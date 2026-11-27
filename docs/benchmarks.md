@@ -11,7 +11,7 @@ the [guide](guide.md#run-from-the-command-line); adding a new environment is in
 | `libero` | Original LIBERO | Container | Direct | Spatial, Object, Goal, Long, 90 |
 | `libero_plus` | LIBERO-Plus perturbations | Container or native | Direct | |
 | `libero_pro` | LIBERO-PRO suites | Container or native | Direct | `_env`, `_object`, `_swap`, `_task`, `_lan` variants |
-| `robotwin` | RoboTwin 2.0 aloha-agilex | Container or native | Direct | `demo_clean`, `demo_randomized` |
+| `robotwin` | RoboTwin 2.0 aloha-agilex | Container or native | Direct, Hybrid | `demo_clean`, `demo_randomized` |
 | `rmbench` | Memory-dependent dual-arm | Native | Direct | |
 | `calvin` | CALVIN Panda | Container or native | Direct | One task per episode |
 | `robolab` | RoboLab DROID, Isaac Sim | Native service | Direct, Hybrid | No automatic setup |
@@ -127,6 +127,31 @@ build with the pinned revision, PyTorch 2.8 / CUDA 12.8, SAPIEN 3.0.0b1, mplib
 `python -m evoab.integrations.robotwin.server --native-root … --task … --seed …`
 from a runtime with the official assets. The upstream expert admits each seed
 first; a rejected seed is a setup exclusion, not an agent failure.
+
+The Hybrid binding `robotwin_aloha_joint` accepts the three native RGB cameras
+and the native 14-value joint observation in left-arm, left-gripper, right-arm,
+right-gripper order. It executes absolute joint targets through native `qpos`
+steps. Native interpolation receives the original scalar openings and applies
+saturation at the servo step. Direct TCP tools use native `ee` steps
+in the same episode. Use an actor service that declares this profile and pass
+`--no-vla-review`. The reference checkpoint is
+[`lerobot/smolvla_robotwin`](https://huggingface.co/lerobot/smolvla_robotwin)
+at revision `eb55d3a74f6cd26c6388aecd116b37b63fac144d`. Use a separate LeRobot
+environment with its SmolVLA dependencies and a CUDA-enabled PyTorch. Run
+`scripts/evaluation/robotwin_smolvla_smoke.py` in that environment first.
+
+Create a local actor TOML with `backend = "smolvla"`, `worker_python` set to
+the LeRobot interpreter, `checkpoint` set to the local checkpoint directory,
+and `checkpoint_sha256` set to the SHA-256 of its `model.safetensors`. Set
+`model` to the checkpoint ID and `model_config_name` to a versioned label.
+Serialize `joint_profile(50).model_dump(mode="json", exclude_none=True)` from
+`evoab.integrations.robotwin.action_binding` under the `profile` key. Start
+the service with `python -m evoab.services.actor.server --config ACTOR_TOML`.
+
+Use `scripts/evaluation/robotwin_screen.py` to record native VLA-only passes
+and freeze initial observations. Run `scripts/evaluation/robotwin_agent_eval.py
+--guided` against that manifest with an Agent model preset. Both scripts provide
+their runtime arguments through `--help`.
 
 **RMBench** (memory-dependent tasks): native only, from the pinned
 [RMBench](https://github.com/RoboTwin-Platform/RMBench) checkout with its own
