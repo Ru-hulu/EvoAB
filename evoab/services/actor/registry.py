@@ -35,6 +35,7 @@ _BACKENDS = {
     "navila": BackendDefinition("navila", f"{_PACKAGE}.navila", "NaVILABackend",
                                f"{_PACKAGE}.navila.deployment"),
     "xpolicylab": BackendDefinition("xpolicylab", f"{_PACKAGE}.xpolicylab", "XPolicyLabBackend"),
+    "evo1": BackendDefinition("evo1", f"{_PACKAGE}.evo1", "Evo1Backend"),
 }
 _ALIASES = {"pi05": "openpi"}
 

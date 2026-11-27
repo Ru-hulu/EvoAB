@@ -4,8 +4,7 @@ from __future__ import annotations
 from evoab.services.deployment.config import LaunchPlan, Recipe, environment_options
 from evoab.services.deployment.runtime import check_python, query_python
 
-DEFAULT_PORT = 18786
-DEFAULT_MAX_STEPS = 500
+from . import DEFAULT_PORT
 
 _TASKS_SCRIPT = """import json
 import metaworld
