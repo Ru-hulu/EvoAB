@@ -44,6 +44,7 @@ antigravity = ["google-antigravity==0.1.23"]
 agent = ["nanobot-ai==0.4.1", "scipy>=1.10"]
 benchmarks = ["scipy>=1.10", "PyYAML>=6,<7"]
 xpolicylab = ["websockets>=14,<18", "msgpack>=1,<2", "msgpack-numpy==0.4.8"]
+evo1 = ["websockets>=15,<18", "opencv-python-headless>=4.8,<5"]
 # Compatibility extras: the base package already includes these features.
 tui = []
 codex = []

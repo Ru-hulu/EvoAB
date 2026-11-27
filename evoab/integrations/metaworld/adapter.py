@@ -14,6 +14,7 @@ from evoab.services.environment.contracts import (
     CameraDescription,
     EnvironmentDescription,
     EnvironmentState,
+    NativeCommand,
     Pose,
     PoseCommand,
     RequestRejected,
@@ -58,7 +59,7 @@ def _hand_body_id(model) -> int:
 
 
 class MetaWorldAdapter:
-    def __init__(self, env, obs, *, episode_id: str, instruction: str, metadata: dict, max_steps: int, depth_enabled: bool):
+    def __init__(self, env, obs, *, episode_id: str, instruction: str, metadata: dict, max_steps: int, depth_enabled: bool, evo1_mode: bool = False):
         import mujoco
 
         self.env = env
@@ -68,9 +69,11 @@ class MetaWorldAdapter:
         self.metadata = metadata
         self.max_steps = int(max_steps)
         self.depth_enabled = bool(depth_enabled)
+        self.evo1_mode = evo1_mode
         self.action_scale = float(getattr(env, "action_scale", 1.0 / 100.0))
         self.hand_body_id = _hand_body_id(env.model)
-        self.renderer = mujoco.Renderer(env.model, height=IMAGE_HEIGHT, width=IMAGE_WIDTH)
+        image_size = 480 if evo1_mode else IMAGE_WIDTH
+        self.renderer = mujoco.Renderer(env.model, height=image_size, width=image_size)
         self.steps = 0
         self.success = False
         self.ended = False
@@ -93,6 +96,7 @@ class MetaWorldAdapter:
             cameras=[CameraDescription(name=name, has_depth=self.depth_enabled, has_calibration=True) for name in CAMERAS],
             control_frequency_hz=float(1.0 / (env.model.opt.timestep * getattr(env, "frame_skip", 5))),
             max_episode_steps=self.max_steps,
+            action_binding="metaworld_evo1" if evo1_mode else None,
             metadata={
                 "control_constraints": (
                     f"Sawyer 4-DoF delta-XYZ + gripper control (action_scale={self.action_scale:.4f} m/step). "
@@ -158,23 +162,30 @@ class MetaWorldAdapter:
         grip = 1.0 - 2.0 * float(np.clip(target.gripper, 0.0, 1.0))
         return np.array([*np.clip(delta_xyz, -1.0, 1.0), grip], dtype=np.float32)
 
-    def step_pose(self, command):
-        self.validate_commands([command], "pose")
+    def _step(self, action, opening):
         if self.ended or self.closed:
             raise RequestRejected("Episode has ended")
-        obs, _, terminated, truncated, info = self.env.step(self._encode(command))
+        obs, _, terminated, truncated, info = self.env.step(action)
         self.obs = np.asarray(obs, dtype=np.float64)
         self.steps += 1
-        self.command_opening = float(np.clip(command.arms["arm"].gripper, 0.0, 1.0))
+        self.command_opening = opening
         self.success = bool((info or {}).get("success", False))
         self.ended = bool(terminated or truncated or self.success or self.steps >= self.max_steps)
         return StepReceipt(accepted=True, state=self.read_state(), diagnostics={"executed_steps": 1})
+
+    def step_pose(self, command):
+        self.validate_commands([command], "pose")
+        return self._step(self._encode(command), float(command.arms["arm"].gripper))
 
     def step_joints(self, command):
         raise RequestRejected("Joint control is unavailable")
 
     def step_native(self, command):
-        raise RequestRejected("Raw action control is unavailable")
+        if not self.evo1_mode or not isinstance(command, NativeCommand) or len(command.values) != 4:
+            raise RequestRejected("MetaWorld requires four native action values")
+        action = np.clip(np.asarray(command.values, dtype=np.float32),
+                         self.env.action_space.low, self.env.action_space.high)
+        return self._step(action, (1.0 - float(action[3])) / 2.0)
 
     def preview_joints(self, commands):
         raise RequestRejected("Joint previews are unavailable")
@@ -199,6 +210,8 @@ class MetaWorldAdapter:
             )
             frames[name] = CameraFrame(rgb, depth, intrinsic, transform)
         state = self.read_state()
+        if self.evo1_mode:
+            state.metadata["evo1_observation"] = self.obs[:8].astype(np.float32).tolist()
         return CapturedObservation(
             self.episode_id,
             self.steps,

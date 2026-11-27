@@ -7,7 +7,7 @@ the [guide](guide.md#run-from-the-command-line); adding a new environment is in
 | Integration | Kind | Prepare with | Control | Notes |
 |---|---|---|---|---|
 | `robodojo` | Dual-arm ARX X5, Isaac Sim 5.1 | Container or native | Direct, Hybrid (Pi0.5) | 42 tasks, 5 capability dimensions |
-| `metaworld` | MetaWorld MT50, MuJoCo | Native (`evoab setup`) | Direct | CPU only; fastest smoke test |
+| `metaworld` | MetaWorld MT50, MuJoCo | Native (`evoab setup`) | Direct, Hybrid | CPU simulator; Evo1 inference uses CUDA |
 | `libero` | Original LIBERO | Container | Direct | Spatial, Object, Goal, Long, 90 |
 | `libero_plus` | LIBERO-Plus perturbations | Container or native | Direct | |
 | `libero_pro` | LIBERO-PRO suites | Container or native | Direct | `_env`, `_object`, `_swap`, `_task`, `_lan` variants |
@@ -96,6 +96,22 @@ and about 38.5 GiB of assets.
 MetaWorld MT50 (`metaworld==3.1.1`) through the shared Direct tools. Prepare with
 `evoab setup --integration metaworld`; tasks are named like `reach-v3`. It needs
 no GPU or Docker, so it is the quickest check that a method runs end to end.
+
+The `metaworld_evo1` Hybrid profile uses an explicit MT50 task variant,
+a zero-action warmup, and the native `corner2` RGB frame. Launch the environment
+server with `--evo1-variant INDEX`, `--instruction TEXT`, and the chosen seed.
+The Evo1 bridge uses a rotated and cropped 448-square image, the first eight
+native observation values, and the first four action channels. Each actor
+inference executes at most 15 samples. The adapter clips native actions to
+the environment bounds and records success from MetaWorld's step information.
+
+Install the `evo1` extra for the actor bridge. Run the upstream Evo1 model service
+with the MetaWorld checkpoint and configure the standard EvoAB actor service
+with backend `evo1`, its WebSocket endpoint, model identity and checkpoint hash,
+and the profile returned by `evoab.integrations.metaworld.action_binding.actor_profile`.
+Set `--no-vla-review` for this binding. Direct tools and the actor use the same
+prepared episode and native success flag.
+
 
 ## LIBERO, LIBERO-Plus, LIBERO-PRO
 
