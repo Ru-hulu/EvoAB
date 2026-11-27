@@ -238,7 +238,9 @@ class CompositionChecks(unittest.TestCase):
             self.assertEqual(config(integration).resolve().tool_modules, ("skills", "scene", "gripper", "episode"))
             with self.assertRaisesRegex(ValueError, "unknown method"):
                 config(integration, recipe="missing").resolve()
-            if integration not in HYBRID:
+            if integration == "robotwin":
+                self.assertIn("hybrid", config(integration, "hybrid").resolve().tool_modules)
+            elif integration not in HYBRID:
                 with self.assertRaisesRegex(ValueError, "no capability 'hybrid'"):
                     config(integration, "hybrid").resolve()
         for missing in ("action_model_url", "action_model_checkpoint_sha256"):

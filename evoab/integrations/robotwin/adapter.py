@@ -5,8 +5,8 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from evoab.services.environment.contracts import (
-    ArmCommand, ArmDescription, ArmState, CameraDescription, EnvironmentDescription,
-    EnvironmentState, Pose, PoseCommand, RequestRejected, StepReceipt,
+    ArmCommand, ArmControlCapabilities, ArmDescription, ArmState, CameraDescription, EnvironmentDescription,
+    EnvironmentState, JointCommand, NativeCommand, Pose, PoseCommand, RequestRejected, StepReceipt,
 )
 from evoab.services.environment.snapshots import CameraFrame, CapturedObservation
 
@@ -73,11 +73,13 @@ class RoboTwinAdapter:
             measured_arm(env.robot, name)
         self.description = EnvironmentDescription(
             arms=[ArmDescription(name=name, control_frame="world", rotation_radius_m=.15,
+                joint_names=[joint.get_name() for joint in getattr(env.robot, name + "_arm_joints")],
+                control=ArmControlCapabilities(commands=["pose", "joints"]),
                 grasp_site_description="Native gripper TCP centre, local X approach axis; normalized scalar opening.") for name in ARMS],
             cameras=[CameraDescription(name=name, has_depth=depth_enabled) for name in self.camera_names],
-            control_frequency_hz=30.0, max_episode_steps=int(env.step_lim), observation_interval_steps=1,
+            action_binding="robotwin_aloha_joint", control_frequency_hz=30.0, max_episode_steps=int(env.step_lim), observation_interval_steps=1,
             metadata={"control_constraints": "Both arms receive coordinated absolute TCP poses and scalar openings.",
-                      "step_unit": "native_policy_action", "native_action_type": "ee",
+                      "step_unit": "native_policy_action", "native_action_types": ["ee", "qpos"],
                       "control_timing": "30 Hz is the upstream nominal policy rate; native trajectory duration varies."},
         )
 
@@ -110,6 +112,12 @@ class RoboTwinAdapter:
             ended=bool(self.finished or self.env.eval_success or steps >= self.env.step_lim))
 
     def validate_commands(self, commands, mode):
+        if mode == "joints":
+            for command in commands:
+                if (not isinstance(command, JointCommand) or set(command.arms) != set(ARMS)
+                        or any(len(command.arms[arm].joints) != 6 for arm in ARMS)):
+                    raise RequestRejected("Supply six joint targets and an opening for each RoboTwin arm")
+            return
         if mode != "pose":
             raise RequestRejected("RoboTwin Direct accepts pose commands only")
         for command in commands:
@@ -121,22 +129,29 @@ class RoboTwinAdapter:
 
     def step_pose(self, command):
         self.validate_commands([command], "pose")
+        return self._step(native_ee_action(command.arms), "ee")
+
+    def _step(self, action, action_type):
         if self.closed or self.read_state().ended:
             raise RequestRejected("Episode has ended")
         before = int(self.env.take_action_cnt)
         # One upstream EE action owns its native planning/servo execution. Shared
         # gripper tools still own waypoint composition and tool termination.
-        self.env.take_action(native_ee_action(command.arms), action_type="ee")
+        self.env.take_action(action, action_type=action_type)
         if self.env.take_action_cnt != before + 1:
             raise RuntimeError("Native action did not advance exactly one policy action")
         self.obs = self.observe()
         return StepReceipt(accepted=True, state=self.read_state(), diagnostics={"executed_steps": 1})
 
     def step_joints(self, command):
-        raise RequestRejected("Joint control is not exposed by this Direct binding")
+        self.validate_commands([command], "joints")
+        action = [value for arm in ARMS for value in (*command.arms[arm].joints, command.arms[arm].gripper)]
+        return self._step(np.asarray(action, dtype=float), "qpos")
 
     def step_native(self, command):
-        raise RequestRejected("Raw action control is not exposed by this Direct binding")
+        if not isinstance(command, NativeCommand) or len(command.values) != 14:
+            raise RequestRejected("RoboTwin native qpos requires 14 finite values")
+        return self._step(np.asarray(command.values, dtype=np.float32), "qpos")
 
     def preview_joints(self, commands):
         raise RequestRejected("Joint previews are unavailable")
@@ -146,6 +161,7 @@ class RoboTwinAdapter:
         if not names or len(names) != len(set(names)) or set(names) - set(self.camera_names):
             raise RequestRejected("Select unique configured cameras")
         state = self.read_state()
+        state.metadata["native_joint_action"] = self.obs["joint_action"]["vector"].tolist()
         return CapturedObservation(self.episode_id, state.state_version, time.time(),
             state.model_dump(mode="json"), camera_frames(self.obs, names, self.depth_enabled), terminated=state.ended)
 

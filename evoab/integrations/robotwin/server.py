@@ -74,7 +74,7 @@ def prepare(args):
 
 def main():
     args = parser().parse_args()
-    serve_episode(lambda: prepare(args), args, "robotwin")
+    serve_episode(lambda: prepare(args), args, "robotwin", capabilities=("pose", "joints", "native", "published_observations"))
 
 
 if __name__ == "__main__":

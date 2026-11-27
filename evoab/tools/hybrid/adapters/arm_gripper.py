@@ -32,6 +32,7 @@ class ArmActionLayout:
 
 class ArmGripperBinding:
     reviewer_supported = True
+    native_opening_interpolation = False
     reviewer_prompt = Path(__file__).resolve().parents[3] / "resources/prompts/actor/hybrid_decision.md"
 
     def __init__(self, *, name, description, actor_info, action_layout: dict[str, ArmActionLayout],
@@ -148,7 +149,7 @@ class ArmGripperBinding:
                     opening = float(values[self.indices[layout.gripper]])
                     if self.clip_grippers:
                         opening = float(np.clip(opening, 0, 1))
-                    if not 0 <= opening <= 1:
+                    if not self.native_opening_interpolation and not 0 <= opening <= 1:
                         raise ValueError("Actor opening must be normalized in [0,1]")
                     if control.gripper == "binary" and opening not in (0, 1):
                         raise ValueError("Actor must declare decoded binary gripper commands")
