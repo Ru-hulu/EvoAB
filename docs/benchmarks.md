@@ -13,7 +13,7 @@ the [guide](guide.md#run-from-the-command-line); adding a new environment is in
 | `libero_pro` | LIBERO-PRO suites | Container or native | Direct | `_env`, `_object`, `_swap`, `_task`, `_lan` variants |
 | `robotwin` | RoboTwin 2.0 aloha-agilex | Container or native | Direct | `demo_clean`, `demo_randomized` |
 | `rmbench` | Memory-dependent dual-arm | Native | Direct | |
-| `calvin` | CALVIN Panda | Container or native | Direct | One task per episode |
+| `calvin` | CALVIN Panda | Container or native | Direct and Hybrid (scene D) | One task per episode |
 | `robolab` | RoboLab DROID, Isaac Sim | Native service | Direct, Hybrid | No automatic setup |
 | `dexjoco` | Panda/Allegro, MuJoCo | Native + actor | Hybrid only | `pick_bucket` |
 | `behavior` | R1Pro mobile manipulation | Adopt native | Hybrid only | Experimental |
@@ -139,6 +139,48 @@ Public image with the pinned `calvin` and `calvin_env` revisions; Studio runs
 scene D with the native scene reset and 360 steps, one task per episode. Natively,
 `python -m evoab.integrations.calvin.server --native-root … --benchmark-root …
 --scene D --scene-reset --task open_drawer`.
+
+Scene D supports the FLOWER CALVIN D policy through the shared Hybrid
+`actor_act` tool. It consumes native static and gripper RGB and sends 30 Hz
+relative TCP actions. Direct tools use absolute TCP poses. The adapter
+reinitializes the relative target from the measured TCP on the first policy
+step after a Direct command. Both paths use the same CALVIN task oracle
+and native step budget.
+
+Run the actor service from the same EvoAB checkout in a separate Python
+environment with the [FLOWER runtime](https://github.com/intuitive-robots/flower_vla_calvin)
+at `acb32ee85719e51aa94139b184c64b1b29f11d33` and its inference dependencies.
+Save the following actor configuration as a local TOML file. The checkpoint
+directory must also contain the released `config.yaml`. Use a local
+Florence-2-large snapshot with its model and tokenizer files.
+
+```toml
+backend = "flower"
+native_root = "/path/to/flower_vla_calvin"
+checkpoint = "/path/to/flower_calvin_d/model.safetensors"
+checkpoint_sha256 = "557cbb923c120c3b51b424640175d964df9f4459e9dd61904b645d633a92294c"
+florence_root = "/path/to/Florence-2-large"
+device = "cuda"
+policy_rng_seed = 0
+
+[http]
+port = 8601
+```
+
+Start it with `python -m evoab.services.actor.server --config flower.toml`.
+Use the `agent_policy` recipe with `--action-model-url`,
+`--action-model-checkpoint-sha256`, and `--no-vla-review` to connect an Agent.
+
+For the paired evaluation, supply `scripts/evaluation/calvin.py screen` a JSON
+array of candidates with `task_id`, `seed`, and `initial_state` (a relative
+path to an NPZ with native `robot_obs` and `scene_obs`). An optional `layout`
+field is saved as provenance. Screening runs without an Agent or Reviewer and
+writes the first ten distinct native passes to `cases.json`. Pass that file
+to the `replay` subcommand and select one Agent model preset. Replay checks
+the reset arrays, initial RGB, revisions, instruction, and actor identity
+before running each case. It records native outcomes and copies the complete
+trajectory for every failed mixed episode. The Agent trajectory retains tool
+arguments, returns, and execution IDs for manual failure analysis.
 
 ## RoboLab
 
