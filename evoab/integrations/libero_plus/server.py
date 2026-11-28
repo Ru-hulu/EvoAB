@@ -2,6 +2,7 @@
 from pathlib import Path
 
 from evoab.integrations.simulation import server_parser, serve_episode, source_root
+from evoab.services.actor.backends.flower.config import NAME
 
 REVISION = "4976dc30028e805ff8094b55501d532c48fec182"
 BUDGETS = {"libero_spatial": 220, "libero_object": 280, "libero_goal": 300, "libero_10": 520}
@@ -16,8 +17,10 @@ def parser(*, suites=tuple(BUDGETS), description=__doc__, port=18781):
     return p
 
 
-def prepare(args, *, benchmark_name="libero_plus", revision=REVISION, budgets=BUDGETS):
+def prepare(args, *, benchmark_name="libero_plus", revision=REVISION, budgets=BUDGETS, action_binding=None):
+    import hashlib
     import os
+    import numpy as np
     import yaml
 
     if args.seed < 0 or args.init_state_index < 0 or args.settle_steps < 1 or (args.max_steps is not None and args.max_steps < 1):
@@ -44,6 +47,8 @@ def prepare(args, *, benchmark_name="libero_plus", revision=REVISION, budgets=BU
         raise ValueError("A different LIBERO package is already imported; use a fresh service process")
     if version("robosuite") != "1.4.0":
         raise ValueError("Use robosuite==1.4.0 in the native service environment")
+    if action_binding and macros.IMAGE_CONVENTION != "opengl":
+        raise ValueError("FLOWER requires the native OpenGL image convention")
     if macros.IMAGE_CONVENTION not in {"opengl", "opencv"}:
         raise ValueError("Unsupported robosuite image convention")
     suite = benchmark.get_benchmark_dict()[args.suite](task_order_index=0)
@@ -59,15 +64,23 @@ def prepare(args, *, benchmark_name="libero_plus", revision=REVISION, budgets=BU
     if base_suite is None and args.max_steps is None:
         raise ValueError("Supply --max-steps for a suite without a declared default")
     max_steps = args.max_steps or budgets[base_suite]
+    # LIBERO-Plus applies native pixel-scale corruptions at 256×256.
+    flower_original = action_binding and benchmark_name == "libero"
+    resolution = 224 if flower_original else 256
+    if benchmark_name == "libero_plus" and action_binding:
+        # The upstream corruption functions use the process-local NumPy RNG.
+        np.random.seed(args.seed)
     env = OffScreenRenderEnv(bddl_file_name=suite.get_task_bddl_file_path(index),
-                            camera_names=list(CAMERAS), camera_heights=256, camera_widths=256,
+                            camera_names=list(CAMERAS), camera_heights=resolution, camera_widths=resolution,
                             camera_depths=args.depth, horizon=max_steps + args.settle_steps, ignore_done=True)
     try:
         env.seed(args.seed)
         env.reset()
-        env.set_init_state(states[args.init_state_index])
+        initial_state = states[args.init_state_index]
+        env.set_init_state(initial_state)
+        settle_action = [0, 0, 0, 0, 0, 0, 0 if flower_original else -1]
         for _ in range(args.settle_steps):
-            obs, _, _, _ = env.step([0, 0, 0, 0, 0, 0, -1])
+            obs, _, _, _ = env.step(settle_action)
         # The final settling observation has passed through the corruption wrapper.
         if env.check_success():
             raise ValueError("Task is already successful after settling; reject this initial state")
@@ -75,16 +88,30 @@ def prepare(args, *, benchmark_name="libero_plus", revision=REVISION, budgets=BU
             metadata={"benchmark": benchmark_name, "native_revision": revision, "suite": args.suite,
                       "task_id": task.name, "task_index": index, "init_state_index": args.init_state_index,
                       "seed": args.seed, "settle_steps": args.settle_steps, "max_steps": max_steps,
+                      "camera_resolution": resolution, "image_convention": macros.IMAGE_CONVENTION,
+                      "initial_state_sha256": hashlib.sha256(
+                          np.asarray(initial_state, dtype="<f8").tobytes()
+                      ).hexdigest(),
                       "evaluation_profile": "direct-rgbd" if args.depth else "direct-rgb"},
-            max_steps=max_steps, depth_enabled=args.depth, convention=macros.IMAGE_CONVENTION)
+            max_steps=max_steps, depth_enabled=args.depth, convention=macros.IMAGE_CONVENTION, action_binding=action_binding)
     except BaseException:
         env.close()
         raise
 
 
 def main():
-    args = parser().parse_args()
-    serve_episode(lambda: prepare(args), args, "libero_plus")
+    options = parser()
+    options.add_argument("--flower", action="store_true",
+                         help="Enable FLOWER for LIBERO-Plus Object perturbations")
+    args = options.parse_args()
+    if args.flower and args.suite != "libero_object":
+        options.error("--flower requires --suite libero_object")
+    binding = NAME if args.flower else None
+    capabilities = ("pose", "published_observations")
+    if binding:
+        capabilities += ("native",)
+    serve_episode(lambda: prepare(args, action_binding=binding), args, "libero_plus",
+                  capabilities=capabilities)
 
 
 if __name__ == "__main__":
