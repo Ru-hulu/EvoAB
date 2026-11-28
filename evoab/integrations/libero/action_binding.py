@@ -75,7 +75,7 @@ class LiberoFlowerBinding:
 
 def create_binding(name, args, description, actor_info):
     environment = description.environment
-    if (name != NAME or description.integration != "libero"
+    if (name != NAME or description.integration not in {"libero", "libero_plus"}
             or "native" not in description.capabilities
             or environment.action_binding != NAME or environment.control_frequency_hz != FREQUENCY
             or not set(CAMERAS) <= {camera.name for camera in environment.cameras}

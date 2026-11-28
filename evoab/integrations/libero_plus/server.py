@@ -2,6 +2,7 @@
 from pathlib import Path
 
 from evoab.integrations.simulation import server_parser, serve_episode, source_root
+from evoab.services.actor.backends.flower.config import NAME
 
 REVISION = "4976dc30028e805ff8094b55501d532c48fec182"
 BUDGETS = {"libero_spatial": 220, "libero_object": 280, "libero_goal": 300, "libero_10": 520}
@@ -63,7 +64,12 @@ def prepare(args, *, benchmark_name="libero_plus", revision=REVISION, budgets=BU
     if base_suite is None and args.max_steps is None:
         raise ValueError("Supply --max-steps for a suite without a declared default")
     max_steps = args.max_steps or budgets[base_suite]
-    resolution = 224 if action_binding else 256
+    # LIBERO-Plus applies native pixel-scale corruptions at 256×256.
+    flower_original = action_binding and benchmark_name == "libero"
+    resolution = 224 if flower_original else 256
+    if benchmark_name == "libero_plus" and action_binding:
+        # The upstream corruption functions use the process-local NumPy RNG.
+        np.random.seed(args.seed)
     env = OffScreenRenderEnv(bddl_file_name=suite.get_task_bddl_file_path(index),
                             camera_names=list(CAMERAS), camera_heights=resolution, camera_widths=resolution,
                             camera_depths=args.depth, horizon=max_steps + args.settle_steps, ignore_done=True)
@@ -72,7 +78,7 @@ def prepare(args, *, benchmark_name="libero_plus", revision=REVISION, budgets=BU
         env.reset()
         initial_state = states[args.init_state_index]
         env.set_init_state(initial_state)
-        settle_action = [0, 0, 0, 0, 0, 0, 0 if action_binding else -1]
+        settle_action = [0, 0, 0, 0, 0, 0, 0 if flower_original else -1]
         for _ in range(args.settle_steps):
             obs, _, _, _ = env.step(settle_action)
         # The final settling observation has passed through the corruption wrapper.
@@ -94,8 +100,18 @@ def prepare(args, *, benchmark_name="libero_plus", revision=REVISION, budgets=BU
 
 
 def main():
-    args = parser().parse_args()
-    serve_episode(lambda: prepare(args), args, "libero_plus")
+    options = parser()
+    options.add_argument("--flower", action="store_true",
+                         help="Enable FLOWER for LIBERO-Plus Object perturbations")
+    args = options.parse_args()
+    if args.flower and args.suite != "libero_object":
+        options.error("--flower requires --suite libero_object")
+    binding = NAME if args.flower else None
+    capabilities = ("pose", "published_observations")
+    if binding:
+        capabilities += ("native",)
+    serve_episode(lambda: prepare(args, action_binding=binding), args, "libero_plus",
+                  capabilities=capabilities)
 
 
 if __name__ == "__main__":

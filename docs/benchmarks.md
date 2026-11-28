@@ -9,7 +9,7 @@ the [guide](guide.md#run-from-the-command-line); adding a new environment is in
 | `robodojo` | Dual-arm ARX X5, Isaac Sim 5.1 | Container or native | Direct, Hybrid (Pi0.5) | 42 tasks, 5 capability dimensions |
 | `metaworld` | MetaWorld MT50, MuJoCo | Native (`evoab setup`) | Direct | CPU only; fastest smoke test |
 | `libero` | Original LIBERO | Container or native | Direct and Hybrid (Object) | Spatial, Object, Goal, Long, 90 |
-| `libero_plus` | LIBERO-Plus perturbations | Container or native | Direct | |
+| `libero_plus` | LIBERO-Plus perturbations | Container or native | Direct and Hybrid (Object) | |
 | `libero_pro` | LIBERO-PRO suites | Container or native | Direct | `_env`, `_object`, `_swap`, `_task`, `_lan` variants |
 | `robotwin` | RoboTwin 2.0 aloha-agilex | Container or native | Direct | `demo_clean`, `demo_randomized` |
 | `rmbench` | Memory-dependent dual-arm | Native | Direct | |
@@ -156,6 +156,17 @@ preflight. Run `replay` with the resulting ten-case manifest and an Agent
 model preset. Replay verifies reset identity and records the native verdicts
 and failed mixed episode traces. Follow the native LIBERO deployment's EGL
 and trusted official initial-state file settings when launching the runner.
+
+For LIBERO-Plus Object, use the same actor service and select the
+`libero_plus` integration. Native Plus Hybrid episodes use 256×256 RGB
+so the upstream perturbations retain their intended pixel scale. FLOWER
+applies its own resize after receiving the observation. Launch the Plus
+server with `--suite libero_object --flower` and use
+`scripts/evaluation/libero.py --integration libero_plus` for screening
+and replay. Screening selects official language perturbations from distinct
+underlying Object tasks. It records the native task name, language
+instruction, seed, state index, state hash and both image hashes. All
+evaluation modes use the Plus server's native success check.
 
 ## RoboTwin 2.0 and RMBench
 
