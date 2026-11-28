@@ -15,7 +15,9 @@ def add_cli_args(parser):
 def get_integration_spec():
     from evoab.integrations.simulation import build_simulation_spec
 
-    spec = build_simulation_spec("libero")
+    from .action_binding import create_binding
+
+    spec = build_simulation_spec("libero", binding_factory=create_binding)
     spec.add_cli_args = add_cli_args
     spec.config_model = LiberoOptions
     spec.deployment_module = "evoab.integrations.libero.deployment"

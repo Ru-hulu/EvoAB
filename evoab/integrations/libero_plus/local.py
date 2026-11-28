@@ -46,7 +46,8 @@ def task_catalog(args, suites, state_path, *, allow_empty=False, budgets=BUDGETS
     return {"native_root": str(root), "tasks": tasks}
 
 
-def episode_plan(args, runtime, output, run_id, integration, default_port, *, init_state_index=0):
+def episode_plan(args, runtime, output, run_id, integration, default_port, *,
+                 init_state_index=0, extra_args=()):
     suite, task = args.runtime_profile, args.task
     if f"{suite}/{task}" not in runtime.data["tasks"]:
         raise ValueError("Select a prepared LIBERO suite with --runtime-profile and a native name with --task")
@@ -57,7 +58,7 @@ def episode_plan(args, runtime, output, run_id, integration, default_port, *, in
                "--native-root", runtime.data["native_root"], "--suite", suite, "--task", task,
                "--init-state-index", str(init_state_index), "--seed", str(seed), "--run-id", run_id,
                "--output-dir", str(output / "environment"), "--host", host, "--port", str(port),
-               "--depth" if args.depth else "--no-depth")
+               "--depth" if args.depth else "--no-depth", *extra_args)
     expected = {"integration": integration, "episode_id": run_id, "metadata.suite": suite,
                 "metadata.task_id": task, "metadata.seed": seed, "metadata.init_state_index": init_state_index}
     connect_host = "127.0.0.1" if host == "0.0.0.0" else host

@@ -7,7 +7,7 @@ import numpy as np
 from .osc import LiberoOSC
 from evoab.services.environment.contracts import (
     ArmCommand, ArmDescription, CameraDescription, EnvironmentDescription,
-    EnvironmentState, PoseCommand, RequestRejected, StepReceipt,
+    EnvironmentState, NativeCommand, PoseCommand, RequestRejected, StepReceipt,
 )
 from evoab.services.environment.snapshots import CameraFrame, CapturedObservation
 
@@ -37,7 +37,7 @@ def observation_frames(obs, sim, names, *, depth_enabled, convention, distorted_
 
 
 class LiberoAdapter:
-    def __init__(self, env, obs, *, episode_id, instruction, metadata, max_steps, depth_enabled, convention):
+    def __init__(self, env, obs, *, episode_id, instruction, metadata, max_steps, depth_enabled, convention, action_binding=None):
         self.env, self.obs = env, obs
         self.episode_id, self.instruction, self.metadata = episode_id, instruction, metadata
         self.max_steps, self.depth_enabled, self.convention = max_steps, depth_enabled, convention
@@ -55,6 +55,7 @@ class LiberoAdapter:
                 has_depth=depth_enabled and not (name == "agentview" and self.distorted_agentview),
                 has_calibration=not (name == "agentview" and self.distorted_agentview)) for name in CAMERAS],
             control_frequency_hz=20.0, max_episode_steps=max_steps,
+            action_binding=action_binding,
             metadata={"control_constraints": self.binding.constraint, "observation_source": "native_libero_wrapper",
                       "robot_prompt": resources.files("evoab.resources").joinpath(
                           "prompts/direct/libero_panda.md").read_text(encoding="utf-8")},
@@ -83,11 +84,14 @@ class LiberoAdapter:
 
     def step_pose(self, command):
         self.validate_commands([command], "pose")
+        return self._step(self.binding.encode(command.arms), float(command.arms["arm"].gripper))
+
+    def _step(self, action, opening):
         if self.ended or self.closed:
             raise RequestRejected("Episode has ended")
-        self.obs, _, done, _ = self.env.step(self.binding.encode(command.arms))
+        self.obs, _, done, _ = self.env.step(action)
         self.steps += 1
-        self.commands = {"arm": float(command.arms["arm"].gripper)}
+        self.commands = {"arm": opening}
         self.success = bool(self.env.check_success())
         self.ended = bool(done or self.success or self.steps >= self.max_steps)
         return StepReceipt(accepted=True, state=self.read_state(), diagnostics={"executed_steps": 1})
@@ -96,7 +100,14 @@ class LiberoAdapter:
         raise RequestRejected("Joint control is unavailable")
 
     def step_native(self, command):
-        raise RequestRejected("Raw action control is unavailable")
+        if self.description.action_binding is None:
+            raise RequestRejected("Raw action control is unavailable")
+        if not isinstance(command, NativeCommand) or len(command.values) != 7:
+            raise RequestRejected("LIBERO requires seven OSC action values")
+        # PandaGripper uses positive values to close and zero to preserve the command.
+        grip = command.values[-1]
+        opening = self.commands["arm"] if grip == 0 else float(grip < 0)
+        return self._step(command.values, opening)
 
     def preview_joints(self, commands):
         raise RequestRejected("Joint previews are unavailable")
