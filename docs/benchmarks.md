@@ -8,9 +8,9 @@ the [guide](guide.md#run-from-the-command-line); adding a new environment is in
 |---|---|---|---|---|
 | `robodojo` | Dual-arm ARX X5, Isaac Sim 5.1 | Container or native | Direct, Hybrid (Pi0.5) | 42 tasks, 5 capability dimensions |
 | `metaworld` | MetaWorld MT50, MuJoCo | Native (`evoab setup`) | Direct | CPU only; fastest smoke test |
-| `libero` | Original LIBERO | Container | Direct | Spatial, Object, Goal, Long, 90 |
-| `libero_plus` | LIBERO-Plus perturbations | Container or native | Direct | |
-| `libero_pro` | LIBERO-PRO suites | Container or native | Direct | `_env`, `_object`, `_swap`, `_task`, `_lan` variants |
+| `libero` | Original LIBERO | Container or native | Direct and Hybrid (Object) | Spatial, Object, Goal, Long, 90 |
+| `libero_plus` | LIBERO-Plus perturbations | Container or native | Direct and Hybrid (Object) | |
+| `libero_pro` | LIBERO-PRO suites | Container or native | Direct and Hybrid (Object) | `_env`, `_object`, `_swap`, `_task`, `_lan` variants |
 | `robotwin` | RoboTwin 2.0 aloha-agilex | Container or native | Direct | `demo_clean`, `demo_randomized` |
 | `rmbench` | Memory-dependent dual-arm | Native | Direct | |
 | `calvin` | CALVIN Panda | Container or native | Direct | One task per episode |
@@ -118,6 +118,66 @@ evoab run --integration libero_pro --deploy local --container --runtime-profile 
 ```
 
 Rerunning setup rescans an installation and replaces its task catalog.
+
+### LIBERO Object with FLOWER
+
+The original LIBERO Object suite supports the shared Hybrid `actor_act` tool
+with [FLOWER LIBERO Object](https://huggingface.co/mbreuss/flower_libero_object).
+Use the checkpoint snapshot `6353955e81eec05bdb084572ad204898cecd1950`
+and FLOWER source at `acb32ee85719e51aa94139b184c64b1b29f11d33`.
+Start the actor service with a TOML configuration:
+
+```toml
+backend = "flower"
+native_root = "/path/to/flower_vla_calvin"
+checkpoint = "/path/to/flower_libero_object/model.safetensors"
+checkpoint_sha256 = "<SHA-256 of model.safetensors>"
+config_sha256 = "<SHA-256 of config.yaml beside the checkpoint>"
+florence_root = "/path/to/Florence-2-large"
+device = "cpu"
+policy_rng_seed = 0
+```
+
+Run `python -m evoab.services.actor.server --config flower.toml` in the
+FLOWER environment with the EvoAB HTTP dependencies installed. Set
+`device = "cuda"` if CUDA is available.
+
+Run the original LIBERO service with `--suite libero_object --flower
+--settle-steps 5` to use its native OpenGL camera observations at 224×224.
+Published RGB stays upright for Direct tools. The policy binding restores the
+OpenGL pixel order expected by FLOWER. Policy deltas and Direct pose commands
+go through the same Panda OSC controller and native task success check.
+
+`scripts/evaluation/libero.py screen` takes the pinned native checkout, a
+native service Python with `robosuite==1.4.0`, and the checkpoint SHA-256.
+It checks the ten official Object tasks, trying additional official
+initial-state indices for tasks that fail. Use `--target-passes 1` for
+preflight. Run `replay` with the resulting ten-case manifest and an Agent
+model preset. Replay verifies reset identity and records the native verdicts
+and failed mixed episode traces. Follow the native LIBERO deployment's EGL
+and trusted official initial-state file settings when launching the runner.
+
+For LIBERO-Plus Object, use the same actor service and select the
+`libero_plus` integration. Native Plus Hybrid episodes use 256×256 RGB
+so the upstream perturbations retain their intended pixel scale. FLOWER
+applies its own resize after receiving the observation. Launch the Plus
+server with `--suite libero_object --flower` and use
+`scripts/evaluation/libero.py --integration libero_plus` for screening
+and replay. Screening selects official language perturbations from distinct
+underlying Object tasks. It records the native task name, language
+instruction, seed, state index, state hash and both image hashes. All
+evaluation modes use the Plus server's native success check.
+
+LIBERO-PRO uses the same FLOWER actor for the released Object perturbation
+suites `libero_object_lan`, `libero_object_swap`,
+`libero_object_object`, and `libero_object_task`. The native service
+uses the language instruction parsed by the simulator from the perturbed BDDL,
+since some perturbations retain the original filename while changing the task.
+Start it with `--flower`, or select one of these suites with an action model
+URL in a managed run. Use `scripts/evaluation/libero.py --integration libero_pro`
+to screen and replay. Screening tries language variants first and selects
+distinct underlying tasks. Replay verifies the BDDL hash, instruction,
+initial-state hash, and images against screening.
 
 ## RoboTwin 2.0 and RMBench
 

@@ -5,7 +5,7 @@ from pathlib import Path
 from evoab.services.deployment.config import Recipe
 from evoab.services.deployment.runtime import query_python
 from .demo_assets import prepare_previews as prepare_previews
-from .server import REVISION, SUITES
+from .server import FLOWER_SUITES, REVISION, SUITES
 from evoab.integrations.libero_plus.local import episode_plan, refresh_catalog, task_catalog
 
 empty_catalog_hint = (
@@ -55,4 +55,11 @@ def verify(runtime):
 
 
 def plan(args, runtime, output, run_id):
-    return episode_plan(args, runtime, output, run_id, "libero_pro", 18782)
+    index = getattr(args, "init_state_index", 0)
+    if index < 0:
+        raise ValueError("--init-state-index must be nonnegative")
+    actor_enabled = bool(getattr(args, "action_model_url", None))
+    if actor_enabled and args.runtime_profile not in FLOWER_SUITES:
+        raise ValueError("FLOWER control requires a released LIBERO-PRO Object perturbation suite")
+    return episode_plan(args, runtime, output, run_id, "libero_pro", 18782,
+                        init_state_index=index, extra_args=("--flower",) if actor_enabled else ())

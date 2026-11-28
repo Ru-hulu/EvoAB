@@ -7,7 +7,7 @@ from evoab.services.deployment.config import LaunchPlan
 from .server import BUDGETS
 
 
-def refresh_catalog(args, runtime, suites, state_path, *, budgets=BUDGETS):
+def refresh_catalog(args, runtime, suites, state_path, *, budgets=BUDGETS, bddl_name=None):
     """Rescan only the installation named by the validated runtime record."""
     recorded = runtime.data.get("native_root")
     if not args.native_root or not recorded:
@@ -19,10 +19,10 @@ def refresh_catalog(args, runtime, suites, state_path, *, budgets=BUDGETS):
         raise ValueError(f"This cache entry records the LIBERO installation at {recorded_root}; "
                          f"--native-root resolves to {requested}. Use the recorded installation "
                          "or a separate --cache-dir.")
-    return task_catalog(args, suites, state_path, allow_empty=True, budgets=budgets)
+    return task_catalog(args, suites, state_path, allow_empty=True, budgets=budgets, bddl_name=bddl_name)
 
 
-def task_catalog(args, suites, state_path, *, allow_empty=False, budgets=BUDGETS):
+def task_catalog(args, suites, state_path, *, allow_empty=False, budgets=BUDGETS, bddl_name=None):
     if not args.native_root:
         raise ValueError("LIBERO requires a pinned --native-root")
     root = args.native_root.expanduser().resolve()
@@ -36,7 +36,7 @@ def task_catalog(args, suites, state_path, *, allow_empty=False, budgets=BUDGETS
     for suite in suites:
         base = next(s for s in budgets if suite == s or suite.startswith(s + "_"))
         for name in mapping.get(suite, []):
-            bddl = native / "bddl_files" / suite / (name + ".bddl")
+            bddl = native / "bddl_files" / suite / (bddl_name(name) if bddl_name else f"{name}.bddl")
             states = state_path(native / "init_files", suite, name)
             if states is not None and materialized_asset(bddl) and materialized_asset(states):
                 tasks[f"{suite}/{name}"] = {"spec": {"backend": suite, "robots": ["Franka Panda"],
@@ -46,7 +46,8 @@ def task_catalog(args, suites, state_path, *, allow_empty=False, budgets=BUDGETS
     return {"native_root": str(root), "tasks": tasks}
 
 
-def episode_plan(args, runtime, output, run_id, integration, default_port, *, init_state_index=0):
+def episode_plan(args, runtime, output, run_id, integration, default_port, *,
+                 init_state_index=0, extra_args=()):
     suite, task = args.runtime_profile, args.task
     if f"{suite}/{task}" not in runtime.data["tasks"]:
         raise ValueError("Select a prepared LIBERO suite with --runtime-profile and a native name with --task")
@@ -57,7 +58,7 @@ def episode_plan(args, runtime, output, run_id, integration, default_port, *, in
                "--native-root", runtime.data["native_root"], "--suite", suite, "--task", task,
                "--init-state-index", str(init_state_index), "--seed", str(seed), "--run-id", run_id,
                "--output-dir", str(output / "environment"), "--host", host, "--port", str(port),
-               "--depth" if args.depth else "--no-depth")
+               "--depth" if args.depth else "--no-depth", *extra_args)
     expected = {"integration": integration, "episode_id": run_id, "metadata.suite": suite,
                 "metadata.task_id": task, "metadata.seed": seed, "metadata.init_state_index": init_state_index}
     connect_host = "127.0.0.1" if host == "0.0.0.0" else host

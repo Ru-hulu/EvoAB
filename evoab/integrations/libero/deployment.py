@@ -60,4 +60,8 @@ def plan(args, runtime, output, run_id):
     index = getattr(args, "init_state_index", 0)
     if index < 0:
         raise ValueError("--init-state-index must be nonnegative")
-    return episode_plan(args, runtime, output, run_id, "libero", PORT, init_state_index=index)
+    actor_enabled = bool(getattr(args, "action_model_url", None))
+    if actor_enabled and args.runtime_profile != "libero_object":
+        raise ValueError("FLOWER control is available for the LIBERO Object suite")
+    return episode_plan(args, runtime, output, run_id, "libero", PORT, init_state_index=index,
+                        extra_args=("--flower", "--settle-steps", "5") if actor_enabled else ())

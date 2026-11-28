@@ -42,12 +42,19 @@ def _state_path(root, suite, name):
 
 
 def external_data(args):
-    return task_catalog(args, BUDGETS, _state_path)
+    return task_catalog(args, BUDGETS, _state_path, bddl_name=task_bddl_name)
 
 
 def refresh_external_data(args, runtime):
     """Rescan the installation recorded by setup; an empty result disables its tasks."""
-    return refresh_catalog(args, runtime, BUDGETS, _state_path)
+    return refresh_catalog(args, runtime, BUDGETS, _state_path, bddl_name=task_bddl_name)
+
+
+def task_bddl_name(name):
+    # The Plus wrapper decodes the virtual view suffix and loads the base BDDL.
+    if "_view_" in name and "_initstate_" in name:
+        name = name.split("_view_", 1)[0]
+    return f"{name}.bddl"
 
 
 def verify(runtime):
@@ -67,4 +74,11 @@ def verify(runtime):
 
 
 def plan(args, runtime, output, run_id):
-    return episode_plan(args, runtime, output, run_id, "libero_plus", 18781)
+    index = getattr(args, "init_state_index", 0)
+    if index < 0:
+        raise ValueError("--init-state-index must be nonnegative")
+    actor_enabled = bool(getattr(args, "action_model_url", None))
+    if actor_enabled and args.runtime_profile != "libero_object":
+        raise ValueError("FLOWER control is available for the LIBERO-Plus Object suite")
+    return episode_plan(args, runtime, output, run_id, "libero_plus", 18781,
+                        init_state_index=index, extra_args=("--flower",) if actor_enabled else ())
