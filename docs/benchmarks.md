@@ -10,7 +10,7 @@ the [guide](guide.md#run-from-the-command-line); adding a new environment is in
 | `metaworld` | MetaWorld MT50, MuJoCo | Native (`evoab setup`) | Direct | CPU only; fastest smoke test |
 | `libero` | Original LIBERO | Container or native | Direct and Hybrid (Object) | Spatial, Object, Goal, Long, 90 |
 | `libero_plus` | LIBERO-Plus perturbations | Container or native | Direct and Hybrid (Object) | |
-| `libero_pro` | LIBERO-PRO suites | Container or native | Direct | `_env`, `_object`, `_swap`, `_task`, `_lan` variants |
+| `libero_pro` | LIBERO-PRO suites | Container or native | Direct and Hybrid (Object) | `_env`, `_object`, `_swap`, `_task`, `_lan` variants |
 | `robotwin` | RoboTwin 2.0 aloha-agilex | Container or native | Direct | `demo_clean`, `demo_randomized` |
 | `rmbench` | Memory-dependent dual-arm | Native | Direct | |
 | `calvin` | CALVIN Panda | Container or native | Direct | One task per episode |
@@ -167,6 +167,17 @@ and replay. Screening selects official language perturbations from distinct
 underlying Object tasks. It records the native task name, language
 instruction, seed, state index, state hash and both image hashes. All
 evaluation modes use the Plus server's native success check.
+
+LIBERO-PRO uses the same FLOWER actor for the released Object perturbation
+suites `libero_object_lan`, `libero_object_swap`,
+`libero_object_object`, and `libero_object_task`. The native service
+uses the language instruction parsed by the simulator from the perturbed BDDL,
+since some perturbations retain the original filename while changing the task.
+Start it with `--flower`, or select one of these suites with an action model
+URL in a managed run. Use `scripts/evaluation/libero.py --integration libero_pro`
+to screen and replay. Screening tries language variants first and selects
+distinct underlying tasks. Replay verifies the BDDL hash, instruction,
+initial-state hash, and images against screening.
 
 ## RoboTwin 2.0 and RMBench
 

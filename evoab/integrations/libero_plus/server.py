@@ -17,7 +17,8 @@ def parser(*, suites=tuple(BUDGETS), description=__doc__, port=18781):
     return p
 
 
-def prepare(args, *, benchmark_name="libero_plus", revision=REVISION, budgets=BUDGETS, action_binding=None):
+def prepare(args, *, benchmark_name="libero_plus", revision=REVISION, budgets=BUDGETS,
+            action_binding=None, instruction_from_bddl=False):
     import hashlib
     import os
     import numpy as np
@@ -70,7 +71,8 @@ def prepare(args, *, benchmark_name="libero_plus", revision=REVISION, budgets=BU
     if benchmark_name == "libero_plus" and action_binding:
         # The upstream corruption functions use the process-local NumPy RNG.
         np.random.seed(args.seed)
-    env = OffScreenRenderEnv(bddl_file_name=suite.get_task_bddl_file_path(index),
+    bddl_path = suite.get_task_bddl_file_path(index)
+    env = OffScreenRenderEnv(bddl_file_name=bddl_path,
                             camera_names=list(CAMERAS), camera_heights=resolution, camera_widths=resolution,
                             camera_depths=args.depth, horizon=max_steps + args.settle_steps, ignore_done=True)
     try:
@@ -84,7 +86,10 @@ def prepare(args, *, benchmark_name="libero_plus", revision=REVISION, budgets=BU
         # The final settling observation has passed through the corruption wrapper.
         if env.check_success():
             raise ValueError("Task is already successful after settling; reject this initial state")
-        return LiberoAdapter(env, obs, episode_id=args.run_id, instruction=task.language,
+        instruction = env.language_instruction if instruction_from_bddl else task.language
+        source = {"instruction_source": "bddl", "bddl_sha256": hashlib.sha256(
+            Path(bddl_path).read_bytes()).hexdigest()} if instruction_from_bddl else {}
+        return LiberoAdapter(env, obs, episode_id=args.run_id, instruction=instruction,
             metadata={"benchmark": benchmark_name, "native_revision": revision, "suite": args.suite,
                       "task_id": task.name, "task_index": index, "init_state_index": args.init_state_index,
                       "seed": args.seed, "settle_steps": args.settle_steps, "max_steps": max_steps,
@@ -92,7 +97,7 @@ def prepare(args, *, benchmark_name="libero_plus", revision=REVISION, budgets=BU
                       "initial_state_sha256": hashlib.sha256(
                           np.asarray(initial_state, dtype="<f8").tobytes()
                       ).hexdigest(),
-                      "evaluation_profile": "direct-rgbd" if args.depth else "direct-rgb"},
+                      "evaluation_profile": "direct-rgbd" if args.depth else "direct-rgb", **source},
             max_steps=max_steps, depth_enabled=args.depth, convention=macros.IMAGE_CONVENTION, action_binding=action_binding)
     except BaseException:
         env.close()

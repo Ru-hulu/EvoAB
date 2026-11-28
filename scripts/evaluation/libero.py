@@ -1,4 +1,4 @@
-"""Screen LIBERO or LIBERO-Plus Object with FLOWER and replay the frozen cases."""
+"""Screen LIBERO-family Object tasks with FLOWER and replay the frozen cases."""
 import argparse
 import ast
 from contextlib import contextmanager
@@ -13,6 +13,7 @@ from urllib.request import ProxyHandler, build_opener
 
 from evoab.config import SessionConfig
 from evoab.integrations.libero_plus.deployment import _state_path, task_bddl_name
+from evoab.integrations.libero_pro.server import FLOWER_SUITES
 from evoab.services.actor.backends.flower.config import CHECKPOINT_ID, HORIZON
 from evoab.session import assemble_session
 from evoab.tools.selection import TOOL_GROUPS
@@ -32,6 +33,7 @@ SUITE = "libero_object"
 RESET_FIELDS = ("native_revision", "suite", "task_id", "task_index", "init_state_index",
                 "initial_state_sha256", "seed", "settle_steps", "max_steps",
                 "camera_resolution", "image_convention")
+PRO_RESET_FIELDS = ("instruction_source", "bddl_sha256")
 
 
 def read(url):
@@ -56,7 +58,7 @@ def episode(args, case, directory, mode):
         process = subprocess.Popen([
             args.native_python, "-m", f"evoab.integrations.{args.integration}.server",
             "--native-root", str(args.benchmark_root),
-            "--suite", SUITE, "--flower", "--settle-steps", str(args.settle_steps),
+            "--suite", case.get("suite", SUITE), "--flower", "--settle-steps", str(args.settle_steps),
             "--task", str(case.get("task_id", case.get("task_index"))), "--seed", str(case["seed"]),
             "--max-steps", str(case["max_steps"]),
             "--port", str(args.port), "--run-id", identity,
@@ -153,28 +155,42 @@ def candidate_cases(args):
             for task in range(10)
         )
     native = args.benchmark_root / "libero/libero"
-    tree = ast.parse((native / "benchmark/libero_suite_task_map.py").read_text())
-    mapping = next(ast.literal_eval(node.value) for node in tree.body
-                   if isinstance(node, ast.Assign)
-                   and any(isinstance(t, ast.Name) and t.id == "libero_task_map" for t in node.targets))
+    if args.integration == "libero_pro":
+        mapping = {suite: [path.stem for path in sorted((native / "bddl_files" / suite).glob("*.bddl"))]
+                   for suite in FLOWER_SUITES}
+    else:
+        tree = ast.parse((native / "benchmark/libero_suite_task_map.py").read_text())
+        mapping = next(ast.literal_eval(node.value) for node in tree.body
+                       if isinstance(node, ast.Assign)
+                       and any(isinstance(t, ast.Name) and t.id == "libero_task_map" for t in node.targets))
     variants = {}
-    for task in mapping[SUITE]:
-        if "_language_" not in task:
-            continue
-        initial = _state_path(native / "init_files", SUITE, task)
-        if initial.is_file() and (native / "bddl_files" / SUITE / task_bddl_name(task)).is_file():
-            base = task.split("_language_", 1)[0]
-            variants.setdefault(base, []).append(task)
+    for suite in FLOWER_SUITES if args.integration == "libero_pro" else (SUITE,):
+        for task in mapping.get(suite, []):
+            if args.integration == "libero_pro":
+                base, bddl = task, f"{task}.bddl"
+                initial = native / "init_files" / suite / f"{task}.pruned_init"
+            elif "_language_" in task:
+                base, bddl = task.split("_language_", 1)[0], task_bddl_name(task)
+                initial = _state_path(native / "init_files", suite, task)
+            else:
+                continue
+            if initial.is_file() and (native / "bddl_files" / suite / bddl).is_file():
+                variants.setdefault(base, []).append((suite, task))
     if len(variants) < args.target_passes:
-        raise ValueError(f"Only {len(variants)} LIBERO-Plus Object tasks have official language variants and initial states")
+        raise ValueError(f"Only {len(variants)} {args.integration} Object tasks have official perturbations and initial states")
     return (
-        {"task_id": names[variant], "base_task_id": base, "init_state_index": state,
+        {"suite": names[variant][0], "task_id": names[variant][1], "base_task_id": base, "init_state_index": state,
          "seed": args.seed, "max_steps": args.max_steps}
         for state in range(args.initial_states)
         for variant in range(max(map(len, variants.values())))
         for base, names in variants.items()
         if variant < len(names)
     )
+
+
+def reset_metadata(args, info):
+    fields = RESET_FIELDS + PRO_RESET_FIELDS if args.integration == "libero_pro" else RESET_FIELDS
+    return {key: info["metadata"][key] for key in fields}
 
 
 def screen(args, actor):
@@ -185,7 +201,7 @@ def screen(args, actor):
         case_id = f"case-{index:03d}"
         directory = args.output / case_id
         with episode(args, case, directory, "vla_only") as info:
-            reset = {key: info["metadata"][key] for key in RESET_FIELDS}
+            reset = reset_metadata(args, info)
             initial = initial_observation(args)
             baseline(args, directory / "vla_only")
             verdict = outcome(args)
@@ -210,8 +226,8 @@ def replay(args, actor):
         raise ValueError("Cases must have a native pass from the same actor identity")
     if any(case.get("benchmark", case["outcome"].get("benchmark")) != args.integration for case in cases):
         raise ValueError("Frozen cases must come from the selected integration")
-    if args.integration == "libero_plus" and len({case["base_task_id"] for case in cases}) != 10:
-        raise ValueError("Expected ten distinct underlying LIBERO-Plus Object tasks")
+    if args.integration in {"libero_plus", "libero_pro"} and len({case["base_task_id"] for case in cases}) != 10:
+        raise ValueError("Expected ten distinct underlying Object tasks")
     if args.pilot:
         cases = cases[:3]
     passes = {}
@@ -220,7 +236,7 @@ def replay(args, actor):
         for case in cases:
             directory = args.output / f"{mode}-{case['case_id']}"
             with episode(args, case, directory, mode) as info:
-                reset = {key: info["metadata"][key] for key in RESET_FIELDS}
+                reset = reset_metadata(args, info)
                 initial = initial_observation(args)
                 write(directory / "reset_verification.json", {
                     "metadata": reset, "instruction": info["task"], "initial_observation": initial,
@@ -266,7 +282,7 @@ def main():
     parser.add_argument("--benchmark-root", required=True, type=Path)
     parser.add_argument("--native-python", required=True)
     parser.add_argument("--actor-url", default="http://127.0.0.1:8601")
-    parser.add_argument("--integration", choices=("libero", "libero_plus"), default="libero")
+    parser.add_argument("--integration", choices=("libero", "libero_plus", "libero_pro"), default="libero")
     parser.add_argument("--port", type=int)
     parser.add_argument("--checkpoint-sha256", required=True)
     commands = parser.add_subparsers(dest="mode", required=True)
@@ -284,8 +300,8 @@ def main():
     paired.add_argument("--pilot", action="store_true",
                         help="Run the first three frozen cases in each Agent mode in a separate output directory")
     args = parser.parse_args()
-    args.port = args.port or (18781 if args.integration == "libero_plus" else 18801)
-    args.settle_steps = 10 if args.integration == "libero_plus" else 5
+    args.port = args.port or {"libero": 18801, "libero_plus": 18781, "libero_pro": 18782}[args.integration]
+    args.settle_steps = 5 if args.integration == "libero" else 10
     args.env_url = f"http://127.0.0.1:{args.port}"
     args.output = args.output.resolve()
     try:
