@@ -4,9 +4,10 @@ import time
 
 import numpy as np
 
+from evoab.services.actor.backends.flower.config import NAME
 from evoab.services.environment.contracts import (
     ArmDescription, ArmState, CameraDescription, EnvironmentDescription,
-    EnvironmentState, Pose, PoseCommand, RequestRejected, StepReceipt,
+    EnvironmentState, NativeCommand, Pose, PoseCommand, RequestRejected, StepReceipt,
 )
 from evoab.services.environment.snapshots import CameraFrame, CapturedObservation
 
@@ -38,20 +39,22 @@ class CalvinAdapter:
         self.max_steps, self.depth_enabled = max_steps, depth_enabled
         self.steps, self.success, self.finished, self.closed = 0, False, False, False
         self.outcome = None
+        self._direct_since_relative = False
         self.start_info = deepcopy(env.get_info())
         self.cameras = {camera.name: camera for camera in env.cameras}
         if set(self.cameras) != {"static", "gripper"}:
             raise ValueError("CALVIN requires the native static and gripper cameras")
+        robot = env.robot
         self.description = EnvironmentDescription(
             arms=[ArmDescription(name="arm", control_frame="world", rotation_radius_m=.15,
                 grasp_site_description="Native Panda TCP between the longer finger pads; binary opening, 0 closed and 1 open.")],
             cameras=[CameraDescription(name=name, has_depth=depth_enabled) for name in self.cameras],
             control_frequency_hz=float(env.control_freq), max_episode_steps=max_steps,
             observation_interval_steps=1,
+            action_binding=NAME if metadata.get("scene") == "D" and robot.use_target_pose else None,
             metadata={"control_constraints": "World-frame absolute TCP poses; gripper targets below 0.5 close, otherwise open.",
                       "evaluation_protocol": "single_task", "observation_source": "native_calvin"})
         from evoab.integrations.robot_resources import add_robot_resources, urdf_kinematics
-        robot = env.robot
         model = urdf_kinematics(env.scene.data_path / robot.filename)
         model["control"] = {"base_position": list(robot.base_position),
             "base_quaternion_wxyz": [robot.base_orientation[3], *robot.base_orientation[:3]],
@@ -92,12 +95,20 @@ class CalvinAdapter:
 
     def step_pose(self, command):
         self.validate_commands([command], "pose")
-        if self.closed or self.read_state().ended:
-            raise RequestRejected("Episode has ended")
+        self._require_active()
         arm = command.arms["arm"]
         q = arm.pose.quaternion
         # The pinned native API accepts an absolute (position, xyzw, +/-1) tuple.
         action = (list(arm.pose.position), [*q[1:], q[0]], 1 if arm.gripper >= .5 else -1)
+        receipt = self._step(action)
+        self._direct_since_relative = True
+        return receipt
+
+    def _require_active(self):
+        if self.closed or self.finished or self.success or self.steps >= self.max_steps:
+            raise RequestRejected("Episode has ended")
+
+    def _step(self, action):
         observation, _, _, info = self.env.step(action)
         self.steps += 1
         self.success = bool(self.oracle.get_task_info_for_set(self.start_info, info, {self.task}))
@@ -108,7 +119,22 @@ class CalvinAdapter:
         raise RequestRejected("Joint control is unavailable")
 
     def step_native(self, command):
-        raise RequestRejected("Raw action control is unavailable")
+        if not isinstance(command, NativeCommand) or len(command.values) != 7:
+            raise RequestRejected("CALVIN requires seven relative action values")
+        if command.values[-1] not in (-1, 1):
+            raise RequestRejected("CALVIN relative gripper command must be -1 or +1")
+        self._require_active()
+        robot = self.env.robot
+        if self._direct_since_relative and robot.use_target_pose:
+            bullet = self.env.p
+            position, orientation = bullet.getLinkState(
+                robot.robot_uid, robot.tcp_link_id, physicsClientId=self.env.cid,
+            )[:2]
+            robot.target_pos = np.asarray(position, dtype=float)
+            robot.target_orn = np.asarray(bullet.getEulerFromQuaternion(orientation), dtype=float)
+        receipt = self._step(np.array(command.values, dtype=float))
+        self._direct_since_relative = False
+        return receipt
 
     def preview_joints(self, commands):
         raise RequestRejected("Joint previews are unavailable")
