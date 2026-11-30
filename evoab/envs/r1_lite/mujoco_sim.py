@@ -121,12 +121,13 @@ class Arm(KinematicArm):
 
 
 class PosePathCollision:
-    """Read-only contact check for the nominal waypoints of one path.
+    """Read-only contact check for one joint configuration of a nominal path.
 
-    A contact counts when it penetrates, involves robot geometry and is not already
-    present at the measured start. Free bodies the robot already touches are treated
-    as carried and ignored for the whole path. The check uses its own ``MjData`` so
-    the episode state and step count stay unchanged.
+    A contact counts when it penetrates more than the measured start does, involves
+    robot geometry and is not a free body the robot already touches. Free bodies the
+    robot touches at the start are treated as carried and ignored for the whole
+    path. The check uses its own ``MjData`` so the episode state and step count
+    stay unchanged.
     """
 
     PENETRATION_M = 1e-4
@@ -137,8 +138,15 @@ class PosePathCollision:
         self.sites = sites
         self.data = mujoco.MjData(model)
         self.free_bodies = {body for body in range(model.nbody) if self._is_free(body)}
-        self.robot_geoms = {geom for geom in range(model.ngeom)
-                            if (body := int(model.geom_bodyid[geom])) != 0 and body not in self.free_bodies}
+        # Robot links are the bodies between each grasp site and the world, so static
+        # obstacles in the scene never pass as robot geometry.
+        robot_bodies = set()
+        for site in sites.values():
+            body = int(model.site_bodyid[site])
+            while body != 0 and body not in robot_bodies:
+                robot_bodies.add(body)
+                body = int(model.body_parentid[body])
+        self.robot_geoms = {geom for geom in range(model.ngeom) if int(model.geom_bodyid[geom]) in robot_bodies}
         self.side_geoms = {}
         for geom in self.robot_geoms:
             body = self._body_name(geom)
@@ -147,8 +155,12 @@ class PosePathCollision:
                     self.side_geoms[geom] = side
                     break
         self._load(seed)
-        contacts = [contact for contact in self.data.contact[:self.data.ncon]]
-        self.baseline = {frozenset((int(contact.geom1), int(contact.geom2))) for contact in contacts}
+        contacts = list(self.data.contact[:self.data.ncon])
+        # Baseline penetration per pair: a later configuration must go deeper, not just touch again.
+        self.baseline = {
+            frozenset((int(contact.geom1), int(contact.geom2))): max(0.0, -float(contact.dist))
+            for contact in contacts
+        }
         self.carried = {
             body for contact in contacts
             for body in (int(model.geom_bodyid[contact.geom1]), int(model.geom_bodyid[contact.geom2]))
@@ -171,10 +183,11 @@ class PosePathCollision:
     def __call__(self, seed: np.ndarray) -> str | None:
         self._load(seed)
         for contact in self.data.contact[:self.data.ncon]:
-            if float(contact.dist) >= -self.PENETRATION_M:
+            depth = -float(contact.dist)
+            if depth <= self.PENETRATION_M:
                 continue
             geom1, geom2 = int(contact.geom1), int(contact.geom2)
-            if frozenset((geom1, geom2)) in self.baseline:
+            if depth <= self.baseline.get(frozenset((geom1, geom2)), 0.0) + self.PENETRATION_M:
                 continue
             if geom1 not in self.robot_geoms and geom2 not in self.robot_geoms:
                 continue

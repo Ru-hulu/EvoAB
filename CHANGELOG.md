@@ -13,8 +13,9 @@
   and mixed-mode runs accurately instead of zero.
 
 - `check_move_feasibility` reports `safe` and, on the R1 Lite MuJoCo adapter,
-  checks contacts at every nominal waypoint. A new penetrating contact with
-  robot geometry returns `failure.reason: collision`; `collision_checked` says
+  checks contacts at every nominal waypoint and along the joint-space segment
+  between them. A contact that penetrates deeper than at the measured start, or
+  a new one, returns `failure.reason: collision`; `collision_checked` says
   whether the backend evaluated contacts, and the check stays read-only.
   **Migration:** clients that read the tool's `kinematically_feasible` field
   read `safe` instead.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -12,8 +13,13 @@ import numpy as np
 
 from evoab.envs.protocol.contracts import Pose, PosePathFailure, RequestRejected
 
-#: Returns the arm whose links newly collide at one complete joint configuration, or None.
+#: Returns the arm whose links newly collide at one joint configuration, or None.
 CollisionCheck = Callable[[np.ndarray], str | None]
+
+#: Collision samples along one waypoint segment are spaced so no grasp site travels more than this.
+COLLISION_SAMPLE_M = 0.005
+#: Upper bound on samples per segment; a longer segment is sampled more coarsely.
+COLLISION_MAX_SAMPLES = 20
 
 
 @dataclass(frozen=True)
@@ -83,6 +89,7 @@ class PosePathIK:
         for index, waypoint in enumerate(waypoints):
             if waypoint.keys() != self.arms.keys():
                 raise RequestRejected("Each pose waypoint must include both arms")
+            previous = seed
             next_seed = seed.copy()
             for side, arm in self.arms.items():
                 joints = self.solve(arm, waypoint[side], seed=seed)
@@ -92,8 +99,26 @@ class PosePathIK:
                     return PosePathFailure(arm=side, waypoint_index=index, reason="joint_limits")
                 next_seed[arm.qpos] = joints
             seed = next_seed
-            if collision is not None and (side := collision(seed)) is not None:
-                return PosePathFailure(arm=side, waypoint_index=index, reason="collision")
+            if collision is not None:
+                side = self._collision_between(previous, seed, collision)
+                if side is not None:
+                    return PosePathFailure(arm=side, waypoint_index=index, reason="collision")
+        return None
+
+    def _site_positions(self, seed: np.ndarray) -> np.ndarray:
+        self.data.qpos[:] = seed
+        mujoco.mj_kinematics(self.model, self.data)
+        return np.array([self.data.site_xpos[arm.site] for arm in self.arms.values()])
+
+    def _collision_between(self, previous: np.ndarray, current: np.ndarray,
+                           collision: CollisionCheck) -> str | None:
+        """Sample the nominal joint-space segment, both endpoints included."""
+        travel = np.linalg.norm(self._site_positions(current) - self._site_positions(previous), axis=1)
+        samples = min(COLLISION_MAX_SAMPLES, max(1, math.ceil(float(travel.max()) / COLLISION_SAMPLE_M)))
+        for step in range(1, samples + 1):
+            sample = current if step == samples else previous + (current - previous) * (step / samples)
+            if (side := collision(sample)) is not None:
+                return side
         return None
 
 

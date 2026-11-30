@@ -216,11 +216,13 @@ nominal arm waypoints in order using the native IK solver. Each waypoint seeds
 the next with its solved joints. The result reports `safe`, `collision_checked`,
 the checked `state_version`, and the arm, zero-based waypoint index and reason
 for the first failure. The R1 Lite MuJoCo adapter also checks contacts at every
-waypoint: a new penetrating contact that is absent at the measured start and
-does not involve a free body the robot already holds reports `collision`.
+waypoint and joins adjacent waypoints with the nominal joint-space segment,
+sampled about every 5 mm of grasp-site travel. A contact that penetrates more
+than 0.1 mm deeper than at the measured start and does not involve a free body
+the robot already touches reports `collision`.
 Exhausting `max_steps` before the nominal goal returns `step_budget_exhausted`.
 The check leaves the episode state unchanged and assumes ideal tracking.
-Dynamics, gripper travel and the swept volume between waypoints are outside the
+Dynamics, gripper travel and continuous collision detection remain outside the
 check; a backend without collision geometry, such as the hardware kinematics
 model, reports `collision_checked: false`. Restart an older simulator service
 to expose the tool.

@@ -141,10 +141,11 @@ class GripperTools(ToolProvider):
                 "nominal arm waypoints of a move, starting at the measured pose and assuming ideal "
                 "tracking. Accepts the same arguments as move. Returns safe, collision_checked and "
                 "the checked state_version. On failure, failure identifies the arm, zero-based "
-                "waypoint index, and reason; a new penetrating contact reports collision. If the "
-                "step budget ends before the target, the reason is step_budget_exhausted. This "
-                "check commands no motion and evaluates waypoints, not the swept volume between "
-                "them.",
+                "waypoint index, and reason; a contact that penetrates deeper than at the measured "
+                "start reports collision. If the step budget ends before the target, the reason is "
+                "step_budget_exhausted. This check commands no motion and samples the nominal "
+                "joint-space path about every 5 mm of grasp-site travel; it is not continuous "
+                "collision detection.",
                 specs[0].input_schema, readonly=True,
             ))
         return bind_tools([spec for spec in specs if spec.name in self.names], provider_id=self.provider_id,
