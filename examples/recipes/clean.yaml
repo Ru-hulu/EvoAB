@@ -1,0 +1,15 @@
+# A minimal harness baseline with three tools, compact results, and an initial RGB observation.
+id: clean
+label: Clean baseline
+summary: Three tools with compact results and an initial RGB observation.
+roles:
+  main:
+    act: [tools]
+    style: compact
+    initial_observation: true
+    capabilities:
+      - {id: gripper, tools: [move]}
+      - {id: scene, tools: [capture_scene]}
+      - episode
+loop: {entry: main}
+execution: {return_mode: immediate}

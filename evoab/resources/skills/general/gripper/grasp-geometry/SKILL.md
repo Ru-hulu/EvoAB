@@ -100,7 +100,7 @@ faces. Select from current finger access and support clearance; a shape category
 does not establish a successful grasp.
 
 When the current tools expose metric jaw calibration, use `gripper_opening_m`
-for move or `release` with target `opening_m` to pre-open. Otherwise follow the
+with `move` to pre-open, leaving out the pose to hold in place. Otherwise follow the
 declared opening units. Include finger thickness when judging clearance; consult
 published hand geometry through `robot_calibration_path` when available.
 Read the current environment's robot description and published manual for

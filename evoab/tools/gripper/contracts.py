@@ -8,11 +8,11 @@ tool programs that expand them into one or more ``StepRequest`` values.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import Field
 
-from evoab.services.environment.contracts import (
+from evoab.envs.protocol.contracts import (
     Contract,
     FiniteFloat,
 )
@@ -67,12 +67,8 @@ class MoveRequest(Contract):
         ) if getattr(self, key) is not None})
 
 
-class GripperRequest(Contract):
+class StationaryRequest(Contract):
     arms: list[str] = Field(min_length=1)
-    action: Literal["grasp", "release"]
-    openings: dict[str, FiniteFloat] = Field(default_factory=dict)
-    steps: int = Field(default=6, ge=1, le=12, strict=True)
-
-
-class HoldRequest(Contract):
-    steps: int = Field(default=1, ge=1, le=40, strict=True)
+    grippers: dict[str, Annotated[FiniteFloat, Field(ge=0, le=1)]]
+    closing_arms: set[str] = Field(default_factory=set)
+    steps: int = Field(ge=1, le=40, strict=True)

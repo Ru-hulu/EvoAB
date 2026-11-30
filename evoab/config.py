@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import math
 import os
-from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from evoab.context.prompt import get_prompt_builder
+from evoab.agent.context.prompt import get_prompt_builder
 
 
 def _nonnegative(value: str) -> int:
@@ -40,54 +40,53 @@ def resolve_config(args, parser, integration_spec, argv=()):
         resolved = resolve_settings(args, integration_spec, explicit=explicit)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
-    for owner, options in getattr(parser, "agent_options", {}).items():
-        if owner != resolved.agent_backend and (used := explicit & options):
-            parser.error(f"{sorted(used)[0]} requires --agent {owner}")
     return resolved
 
 
 def resolve_settings(args, integration_spec, *, explicit=(), agent_enabled=True):
     """Resolve one runtime configuration without parsing arguments or exiting."""
     explicit = set(explicit)
-    from evoab.agents.registry import get_agent_backend
+    if getattr(args, "benchmark", None) and not getattr(args, "integration", None):
+        from evoab.envs import apply_benchmark
+        apply_benchmark(args)  # --benchmark/--task -> integration, suite or manifest, native task
+    from evoab.agent.loop import NativeAgent
+    # One debug switch: verbose logs and raw model requests; the agent's inputs and tools are unchanged.
+    args.debug = bool(getattr(args, "debug", False))
+    args.log_level = "DEBUG" if args.debug else "INFO"
+    if args.debug:
+        args.telemetry = "debug"
     resolve_recipe(args, integration_spec, explicit=explicit)
-    if getattr(args, "visible_tools", None) is not None:
-        from evoab.composition.components import is_evaluator
-        if args.tool_debug or args.channel == "action" or len(args.compiled_recipe.roles) > 1 \
-                or (args.agent_backend and is_evaluator(args.agent_backend)):
-            raise ValueError("--visible-tools narrows the session tools of a one-role tools or code method "
-                             "without --tool-debug; narrow multi-role methods with "
-                             "--set roles.<role>.capabilities.<id>.tools=[...]")
     if not agent_enabled:
         args.agent_backend, args.model = None, None
     if agent_enabled:
         if not getattr(args, "model", None):
             raise ValueError(f"--model is required (or pin roles.{args.recipe.loop.entry}.brain.model "
                              f"in method {args.recipe_id!r})")
-        get_agent_backend(args.agent_backend).resolve_defaults(args)
     # Read environment variables at the entry point; business modules receive resolved values.
-    if args.no_sam3 and args.sam3_url:
-        raise ValueError("--sam3-url and --no-sam3 are mutually exclusive")
     for name in (
         "env_url",
         "action_model_url",
         "sam3_url",
-        "provider_url",
         "output_dir",
         "obs_pipeline",
     ):
         if getattr(args, name, None) is None:
             setattr(args, name, runtime_env(name.upper()))
-    args._api_key = getattr(args, "_api_key", None) or runtime_env("API_KEY")
-    if hasattr(args, "_vla_review_api_key") and args._vla_review_api_key is None:
-        args._vla_review_api_key = runtime_env("VLA_REVIEW_API_KEY", args._api_key)
     args.output_dir = args.output_dir or "outputs"
-    if args.no_sam3:
+    # The recipe decides whether locate segments (scene option segmentation); the URL only locates SAM3.
+    if not args.segmentation:
         args.sam3_url = None
+    elif not args.sam3_url:
+        raise ValueError("the recipe enables scene segmentation: run a SAM3 service and pass --sam3-url")
     from urllib.parse import urlsplit
 
-    for name in ("env_url", "action_model_url", "sam3_url", "provider_url"):
-        value = getattr(args, name)
+    if getattr(args, "command", None) == "run":
+        args.verifier_url = getattr(args, "verifier_url", None) or runtime_env("VERIFIER_URL")
+        timeout = getattr(args, "verifier_timeout_s", 30)
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("--verifier-timeout-s must be positive and finite")
+    for name in ("env_url", "action_model_url", "sam3_url", "verifier_url"):
+        value = getattr(args, name, None)
         if value:
             try:
                 url = urlsplit(value)
@@ -96,6 +95,8 @@ def resolve_settings(args, integration_spec, *, explicit=(), agent_enabled=True)
                     and url.hostname
                     and (url.port is None or url.port > 0)
                 )
+                if name == "verifier_url":
+                    valid = valid and url.scheme in {"http", "https"} and not (url.query or url.fragment)
             except ValueError:
                 valid = False
             if not valid:
@@ -105,18 +106,15 @@ def resolve_settings(args, integration_spec, *, explicit=(), agent_enabled=True)
     if args.env_url and urlsplit(args.env_url).scheme not in {"http", "https"}:
         raise ValueError("--env-url must be a prepared episode HTTP(S) URL")
     local = getattr(args, "deploy", None) == "local"
-    if getattr(args, "camera_calibration", None) is not None and not local:
-        raise ValueError("--camera-calibration/--no-camera-calibration require --deploy local; "
-                         "configure an external environment service at startup instead")
     if local and args.env_url:
         raise ValueError("--deploy local and --env-url (including environment variables) are mutually exclusive")
     if not args.env_url and not local:
         raise ValueError("--env-url or EVOAB_ENV_URL is required (or select --deploy local)")
     if local:
-        from evoab.services.deployment.config import validate_deployment
+        from evoab.envs.docker.config import validate_deployment
         validate_deployment(args)
     if getattr(args, "obs_pipeline", None):
-        from evoab.observation.toolpackage.config import load_pipeline_config
+        from evoab.envs.observation.toolpackage.config import load_pipeline_config
 
         obs_path = Path(args.obs_pipeline).expanduser().resolve()
         load_pipeline_config(obs_path)
@@ -128,40 +126,15 @@ def resolve_settings(args, integration_spec, *, explicit=(), agent_enabled=True)
             )
         if args.observation_profile != args.integration:
             raise ValueError(
-                "the observation profile must match --integration or be none"
+                "the observation profile must match the benchmark or be none"
             )
-        from evoab.observation import load_observation_profile
+        from evoab.envs.observation import load_observation_profile
 
         load_observation_profile(args.observation_profile)
     if agent_enabled:
-        agent_backend = get_agent_backend(args.agent_backend)
-        # Roles on another agent reuse the run's model through this preset (composition/roles.py).
-        owns = getattr(agent_backend, "owns_provider", False)
-        args.model_preset_name = args.model if owns or getattr(args, "model_preset", False) else None
-        if getattr(args, "model_preset", False) and not owns:
-            if "--provider-url" in explicit or "--provider-profile" in explicit:
-                raise ValueError("--model-preset supplies its own provider URL and profile")
-            from evoab.provider.http_presets import preset_for_protocol
-            connection = preset_for_protocol(args.model, agent_backend.model_protocol)
-            args.model, args.provider_url = connection.model, connection.base_url
-            args.provider_profile, args._api_key = connection.profile, connection.api_key
-        if getattr(agent_backend, "owns_provider", False):
-            agent_backend.validate_config(args, explicit)
-        else:
-            from evoab.provider.registry import validate_provider_profile
-            args.provider_profile = args.provider_profile or f"passthrough.{agent_backend.model_protocol}"
-            validate_provider_profile(args.provider_profile, client_protocol=agent_backend.model_protocol)
-            agent_backend.validate_config(args, explicit)
-        if args.context_policy != "identity" and not args.provider_url:
-            raise ValueError(
-                f"context policy {args.context_policy} requires --provider-url or EVOAB_PROVIDER_URL"
-            )
-        context = resolve_context_config(args)
-        if args.context_policy != "identity":
-            from evoab.context.history import create_context_policy
-
-            create_context_policy(args.context_policy, **context["context_options"])
-        from evoab.composition.roles import validate_roles
+        # The built-in agent: --model names a model preset (evoab models).
+        NativeAgent.validate_config(args, explicit)
+        from evoab.agent.team.roles import validate_roles
         validate_roles(args)
     get_prompt_builder(args.integration)
     integration_spec.validate_cli(args)
@@ -174,9 +147,9 @@ def resolve_settings(args, integration_spec, *, explicit=(), agent_enabled=True)
 
 def resolve_recipe(args, integration_spec, *, explicit=()):
     """Load, override and compile the run's method onto ``args`` (no services opened)."""
-    from evoab.composition.compiler import apply_to_args, compile_recipe
-    from evoab.composition.methods import get_method
-    from evoab.composition.recipe import parse_assignment, with_overrides
+    from evoab.recipe.compiler import apply_to_args, compile_recipe
+    from evoab.recipe.methods import get_method
+    from evoab.recipe.schema import parse_assignment, with_overrides
 
     reference = getattr(args, "recipe", None) or integration_spec.default_recipe
     if not isinstance(reference, str):
@@ -229,102 +202,46 @@ def public_config(args) -> dict:
     return result
 
 
-def resolve_context_config(args) -> dict:
-    """The entry role's compiled context policy (see composition.compiler)."""
-    return {"context_policy": getattr(args, "context_policy", "identity"),
-            "context_options": dict(getattr(args, "context_options", None) or {})}
-
-
-@dataclass(frozen=True)
-class AgentModelConfig:
-    """Resolved main-agent transport settings, separate from SDK options."""
-
-    base_url: str | None
-    api_key: str | None
-    adapter: str
-    request_timeout_s: float
-    max_retries: int
-    retry_backoff_initial_s: float
-    parallel_tool_calls: bool
-
-
-def resolve_agent_model_config(args) -> AgentModelConfig:
-    return AgentModelConfig(
-        base_url=args.provider_url,
-        api_key=args._api_key,
-        adapter=args.provider_profile,
-        request_timeout_s=args.provider_timeout_s,
-        max_retries=args.provider_retries,
-        retry_backoff_initial_s=args.provider_retry_backoff_s,
-        parallel_tool_calls=args.model_parallel_tool_calls,
-    )
-
-
-
-
 class AgentConfig(BaseModel):
-    """Built-in planner settings; credentials are excluded from serialized configuration."""
+    """The built-in agent: a model preset and its reasoning effort."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
     model: str | None = Field(default=None, min_length=1)
-    # None uses the recipe's entry-role brain.
-    agent_backend: str | None = None
     reasoning_effort: Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"] | None = None
-    max_turns: int = Field(default=0, ge=0)
-    provider_url: str | None = None
-    provider_profile: str | None = None
-    api_key: str | None = Field(default=None, exclude=True, repr=False)
-    provider_timeout_s: int = Field(default=600, gt=0)
-    provider_retries: int = Field(default=2, ge=0)
-    provider_retry_backoff_s: int = Field(default=5, ge=0)
-    model_parallel_tool_calls: bool = True
-    agent_python: str | None = None
-    opencode_binary: str = "opencode"
-    opencode_version: str | None = None
-    gemini_binary: str = "gemini"
-    gemini_version: str | None = None
-    gemini_bridge_manifest: str | None = None
-    codex_base_prompt: Literal["default", "robot"] = "robot"
-    codex_web_search: Literal["disabled", "cached", "live"] | None = None
-    mcp_parallel_dispatch: bool = False
-    mcp_timeout_s: int | None = Field(default=None, gt=0)
-    claude_max_budget_usd: float | None = Field(default=None, gt=0, allow_inf_nan=False)
-    claude_effort: Literal["low", "medium", "high", "max"] | None = None
 
 
 class SessionConfig(BaseModel):
-    """One prepared episode. Integration-specific options belong to its registered schema."""
+    """One prepared episode. Benchmark-specific options (task, seed, ...) belong to its schema."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
-    integration: str = Field(min_length=1)
+    benchmark: str = Field(min_length=1)
     env_url: str | None = None
+    verifier_url: str | None = None
+    verifier_timeout_s: float = Field(default=30, gt=0, allow_inf_nan=False)
     agent: AgentConfig | None = None
-    integration_options: dict[str, Any] = Field(default_factory=dict, repr=False)
+    # The benchmark's options, e.g. {"task": "libero_spatial/pick_up_...", "seed": 0}.
+    benchmark_options: dict[str, Any] = Field(default_factory=dict, repr=False)
     instruction: str | None = None
     action_model_url: str | None = None
     sam3_url: str | None = None
-    no_sam3: bool = False
     obs_pipeline: Path | None = None
     output_dir: Path | None = None
     episode_timeout_s: int = Field(default=10800, ge=0)
-    # Method id or recipe file; None uses the integration's default method.
+    # Method id or recipe file; None uses the benchmark's default method.
     recipe: str | None = None
     # Dotted recipe paths or declared parameter names, e.g. {"horizon": "3:10"}.
     recipe_overrides: dict[str, Any] = Field(default_factory=dict)
     experience_dir: Path | None = None
-    visible_tools: list[str] | None = None
-    tool_debug: bool = False
-    tools: list[str] = Field(default_factory=list)
-    save_exchanges: bool = True
-    telemetry: Literal["off", "standard", "debug"] = "standard"
+    telemetry: Literal["off", "standard"] = "standard"
+    debug: bool = False
 
     def resolve(self):
         """Validate offline and return the internal shared runtime settings."""
-        from evoab.integrations import load_integration
+        from evoab.envs import apply_benchmark, load_integration, resolve_benchmark
 
-        spec = load_integration(self.integration).get_integration_spec()
-        options = spec.config_model.model_validate(self.integration_options)
-        values = self.model_dump(exclude={"agent", "integration_options"})
+        spec = load_integration(resolve_benchmark(self.benchmark)[0]).get_integration_spec()
+        options = spec.config_model.model_validate(self.benchmark_options)
+        values = self.model_dump(exclude={"agent", "benchmark_options"})
         values.update({name: getattr(options, name) for name in type(options).model_fields})
         # Tool-only sessions retain model transport defaults for shared tool composition,
         # but do not load, validate or instantiate an agent backend.
@@ -333,27 +250,12 @@ class SessionConfig(BaseModel):
             name: field.get_default() for name, field in AgentConfig.model_fields.items()
             if name not in {"model", "api_key"}
         })
-        values.update(command="run", deploy=None, _api_key=agent.api_key if agent else None)
-        if "vla_review_api_key" in values:
-            values["_vla_review_api_key"] = values.pop("vla_review_api_key")
+        values.update(command="run", deploy=None)
+        namespace = SimpleNamespace(**values)
+        apply_benchmark(namespace)
         explicit = {"--" + name.replace("_", "-") for name in self.model_fields_set}
         if agent:
             explicit.update("--" + name.replace("_", "-") for name in agent.model_fields_set)
-            if "agent_backend" in agent.model_fields_set and agent.agent_backend is not None:
-                explicit.add("--agent")
-        resolved = resolve_settings(SimpleNamespace(**values), spec, explicit=explicit,
+        resolved = resolve_settings(namespace, spec, explicit=explicit,
                                     agent_enabled=agent is not None)
-        if agent:
-            from evoab.agents.registry import get_agent_backend
-
-            backend = resolved.agent_backend
-            if hasattr(get_agent_backend(backend), "evaluator_plan"):
-                raise ValueError(f"{backend} requires the evoab run CLI")
-            for prefix, owner in (("gemini_", "gemini_cli"), ("opencode_", "opencode"),
-                                  ("claude_", "claude_code")):
-                if backend != owner and any(name.startswith(prefix) for name in agent.model_fields_set):
-                    raise ValueError(f"{prefix.rstrip('_').title()} settings require agent_backend={owner!r}")
-            if backend != "codex" and any(name == "agent_python" or name.startswith(("codex_", "mcp_"))
-                                          for name in agent.model_fields_set):
-                raise ValueError("Codex settings require agent_backend='codex'")
         return resolved

@@ -1,232 +1,298 @@
 # Guide
 
-How to install EvoAB, connect models, and run, compose and inspect methods.
-For how it is built and extended, see [architecture](architecture.md); for
-preparing each simulator or robot, see [benchmarks](benchmarks.md).
+Install EvoAB, connect models, and run, compose and inspect methods. How it is
+built and extended is in [architecture](architecture.md); preparing each
+simulator is in [benchmarks](benchmarks.md).
 
 ## Install
 
-EvoAB runs on Linux with Python 3.11 (3.12 works for the CLI; some native
-runtimes require 3.11). macOS can view runs and drive remote environments.
+Use Linux with Python 3.11 (3.12 works for the CLI), [uv](https://docs.astral.sh/uv/) and Docker to run a benchmark.
+Methods that use a policy or SAM3 connect to a service you run separately. macOS can view runs and drive remote
+environments.
 
 ```bash
 git clone https://github.com/Elvin-yk/EvoAB.git ~/evoab && cd ~/evoab
-python3.11 -m venv .venv && source .venv/bin/activate
-pip install -e '.[agent]'
+uv venv -p 3.11 && source .venv/bin/activate
+uv pip install -e '.[agent]'
 evoab doctor
 ```
 
-The repository may be private: if cloning fails, run `gh auth login` and use
-`gh repo clone Elvin-yk/EvoAB ~/evoab`. Extras add harness-side dependencies only;
-simulators, assets and model checkpoints are prepared separately
+Install uv with `curl -LsSf https://astral.sh/uv/install.sh | sh`; `uv venv -p 3.11`
+downloads Python 3.11 when the machine lacks it. The environment has no `pip`:
+install into it with `uv pip`, since a bare `pip` reaches another Python.
+
+If cloning fails, run `gh auth login` and `gh repo clone Elvin-yk/EvoAB ~/evoab`.
+Extras add harness-side dependencies only (`agent` is required; `benchmarks`,
+`dev`); benchmark images and model checkpoints are prepared separately
 ([benchmarks](benchmarks.md)).
 
-| Extra | Adds |
-|---|---|
-| `agent` | The built-in agent (required to run methods) |
-| `robodojo`, `robolab`, `benchmarks` | Geometry and media dependencies for those integrations |
-| `xpolicylab` | Clients for XPolicyLab actor services |
-| `arx_one`, `piper_x` | Real-robot adapters |
-| `dev` | Build and release tools |
+**Docker**: Docker Engine and the user in the `docker` group, plus the NVIDIA
+Container Toolkit (`sudo nvidia-ctk runtime configure --runtime=docker`, then
+restart Docker). Allow about 60 GiB of disk for the benchmark images.
+`evoab benchmarks check` reports anything missing.
 
-**GPU benchmarks run in Docker.** Install Docker Engine, add the user to the
-`docker` group, install the NVIDIA Container Toolkit
-(`sudo nvidia-ctk runtime configure --runtime=docker`, then restart Docker), and
-check `docker run --rm --gpus all nvidia/cuda:12.1.1-base-ubuntu22.04 nvidia-smi`.
-Allow about 120 GiB of disk for images and assets. `evoab benchmarks check`
-reports anything missing.
+**Networks.** If proxy variables break HTTPS to PyPI, install without them
+(`env -u https_proxy -u http_proxy …`); in mainland China set
+`UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple`, which
+`evoab images pull` also forwards into image builds. Start Studio with
+`env -u all_proxy -u ALL_PROXY` when `all_proxy` is a SOCKS proxy.
 
-**Networks.** If shell proxy variables break HTTPS to PyPI, install without them
-(`env -u https_proxy -u http_proxy …`). In mainland China, add
-`--index-url https://pypi.tuna.tsinghua.edu.cn/simple`; Studio chooses package
-and model mirrors for container builds by itself. If `all_proxy` is a SOCKS
-proxy, start Studio with `env -u all_proxy -u ALL_PROXY`.
-
-**Coding agents installing EvoAB** should: check `nvidia-smi` and free disk;
-clone and install as above; set up Docker GPU access, asking before every
-`sudo`; start Studio in tmux (next section); run `evoab benchmarks check`; then
-hand over the Studio URL. Never ask for, type or store API keys: the user enters
-them in Studio.
+**Coding agents installing EvoAB** check `nvidia-smi` and free disk, install as
+above, set up Docker GPU access asking before every `sudo`, start Studio in tmux,
+run `evoab benchmarks check` and hand over the Studio URL. They never ask for,
+type or store API keys: the user enters them in Studio.
 
 ## Models
 
-The built-in agent (`--agent native`, the default) calls models through
-**presets**. A preset names a provider (base URL, protocol, key) and a model ID
-with its limits and reasoning effort. Presets, providers and recorded usage live
-in `~/.config/evoab/agent/` (keys mode 600) and are managed in Studio
-(设置 → 模型) or with the CLI:
+The built-in agent calls models through **presets**: a provider (base URL,
+protocol, key) plus a model ID with its limits and reasoning effort. Presets and
+recorded usage live in `~/.config/evoab/agent/` (keys mode 600), managed in
+Studio (设置 → 模型) or with the CLI, which reads keys only from an environment
+variable or standard input:
 
 ```bash
-evoab models list
 evoab models add-provider "My API" --base-url https://host/v1 --key-env MY_API_KEY
 evoab models add-preset my-model --provider my_api --model MODEL_ID --effort medium
+evoab models list
 evoab usage
 ```
 
-The CLI reads keys only from an environment variable or standard input, never
-from arguments. Studio launches every method on the built-in agent. Other agent
-runtimes (Codex, Claude Code, OpenCode, Gemini CLI, Antigravity) remain available
-from the command line with `--agent`; add `--model-preset` so `--model` names a
-preset and the agent takes its model ID, base URL, protocol and key from it.
+Every method runs on EvoAB's built-in agent; `--model` picks the preset.
 
 ## Studio
 
 ```bash
-evoab studio --runs-root ~/evoab-runs --port 8770
-# keep it running, e.g.:
 tmux new-session -d -s evoab-studio "evoab studio --runs-root ~/evoab-runs --port 8770"
 ```
 
-Open `http://<host>:8770` (forward the port for a remote machine). The header
-shows the commit Studio runs and turns amber when that build has local changes,
-is unknown, or was updated while the page was open.
-
-- **发起任务**: choose run type, benchmark, task, method, model, then confirm.
-  RoboDojo tasks are grouped by capability dimension; generalization tasks offer
-  standard and random layouts; seed and layout pick the evaluation scene
-  ([benchmarks](benchmarks.md#robodojo)). The method step shows each method's
-  component graph and parameters; Agent team lets you compose roles from cards.
-- **运行记录**: running and finished runs, replay step by step, token and cost.
-- **设置**: 概览 (usage), 模型 (providers and presets), 评测集 (deploy, check and
-  remove benchmark runtimes).
-
-Everything Studio does is also a command backed by the same code; add `--json`
-for the API payload. The HTTP API is described at `/openapi.json`.
-
-```bash
-evoab benchmarks list
-evoab benchmarks tasks robodojo
-evoab runs launch --integration robodojo --task stack_bowls --method agentic --model my-model
-evoab runs list
-evoab runs trace RUN_ID            # rounds, tool calls, results and why the run ended
-evoab runs trace RUN_ID --round 4  # full input and output of one model request
-evoab runs stop RUN_ID
-```
+Open `http://<host>:8770`. The header shows the commit Studio runs and turns
+amber when that build has local changes or was updated while the page was open.
+**发起任务** picks benchmark, task, method and model; **运行记录** replays runs step by step with token
+cost; **设置** manages models and benchmark runtimes. Every Studio action is also
+a command (`evoab runs launch|list|trace|stop`, `evoab benchmarks list|tasks`,
+add `--json`); the HTTP API is at `/openapi.json`. Studio is frozen while new
+capabilities land in the CLI, recipes and SDK first.
 
 ## Run from the command line
 
-One `evoab run` is one episode. Either let EvoAB start the environment
-(`--deploy local`, from a prepared runtime) or connect to a running one
-(`--env-url`).
+One `evoab run` is one episode. The split is strict:
+
+- **The recipe says how the agent works**: what it is given (`inputs`), how it
+  acts (`act`: tools, code, action), which tools and options it has, its context, budget
+  and loop. Change it in the YAML or for one run with `--set PATH=VALUE`.
+- **The command line says which run**: benchmark, task and scene, where the
+  environment and services run, which model, and where output goes.
+
+EvoAB starts the benchmark's container for the episode and stops it afterwards;
+you never start environments or pass their addresses yourself.
 
 ```bash
-evoab run --integration robodojo --deploy local --task stack_bowls \
-  --recipe agentic --model my-model --no-sam3 --output-dir ./runs --monitor
+evoab run --benchmark calvin --task open_drawer \
+  --recipe tools --model my-model --output-dir ./runs --monitor
 
-evoab run --integration robodojo --env-url http://127.0.0.1:18760 \
-  --recipe agentic --model my-model --no-sam3
+# the same method, RGB only, acting through tools and action chunks
+evoab run --benchmark calvin --task open_drawer --recipe tools --model my-model \
+  --set inputs.depth=false --set 'roles.main.act=[tools,action]'
 ```
 
-| Flag | Meaning |
+| Flag | Selects |
 |---|---|
-| `--integration` | Required: which environment adapter |
-| `--recipe` | Method id, method directory or recipe file (default: the integration's default method) |
-| `--set NAME=VALUE` | Override a declared parameter or any dotted recipe path |
-| `--model`, `--reasoning-effort`, `--max-turns` | Override the entry role's brain |
-| `--task`, `--seed`, `--layout-id` | Which task and evaluation scene (local deploy), or identity checks (`--env-url`) |
-| `--no-depth`, `--no-camera-calibration` | Observation setting of a local environment (RoboDojo captures depth by default) |
-| `--no-sam3` / `--sam3-url` | Disable SAM3 or point at a running SAM3 service |
-| `--container` | Run the environment in its Docker runtime |
-| `--episode-timeout-s` | Episode wall-clock budget (default 10800) |
-| `--visible-tools NAME…` | Expose only these tools (one-role tools/code methods) |
-| `--obs-pipeline FILE` | Attach an observation pipeline (SAM3, FoundationPose) in front of the environment |
-| `--monitor` | Serve a live web console for this run |
-| `--validate-config`, `--print-config` | Check or print the resolved configuration offline, then exit |
+| `--benchmark`, `--recipe`, `--set` | The benchmark (`libero`, `libero_pro`, `calvin` or a custom one), the method (id, directory or file), recipe overrides |
+| `--task`, `--seed`, `--instruction` | The episode; task IDs are what `evoab benchmarks tasks` lists (LIBERO: `SUITE/TASK`) |
+| `--env-gpu` | Which GPU the environment's container uses |
+| `--sam3-url`, `--action-model-url`, `--action-model-checkpoint-sha256` | Where perception and policy services run, and which checkpoint |
+| `--model`, `--reasoning-effort` | Which model preset, and its effort |
+| `--episode-timeout-s`, `--output-dir`, `--experience-dir`, `--monitor` | Wall-clock budget, outputs, live console |
+| `--debug` | Verbose logs and raw model requests in the run record; never changes what the agent sees or does |
+| `--validate-config`, `--print-config` | Check or print the resolved configuration offline |
 
-`evoab run --integration X --help` lists the integration's own options. `evoab
-tui` runs one task interactively against an `--env-url`; `evoab deploy env`
-starts a prepared environment in the foreground for it.
+`evoab run --benchmark X --help` lists everything.
 
-**Outcomes.** Tool success, agent completion and task success are separate.
-The agent ends with `finish`, which returns only an acknowledgement; the
-environment decides success, and the agent never sees the verdict.
+**Outcomes.** Tool success, agent completion and task success are separate. The
+agent ends with `finish`, which returns an acknowledgement; the environment
+decides success and the agent never sees the verdict.
 
 ## Methods and recipes
 
-A recipe names one or more **roles** and the **loop** connecting them. Each role
-has a brain (model and effort; the agent defaults to the run's), a **channel**,
-**capabilities** and a **context** policy.
+An agent acts in three ways: it calls **tools**, writes **code** (programs that
+call the same tools through `run_program`), or emits **action** chunks. A role's
+`act` enables any combination. The built-in methods `tools`, `code` and `action`
+(`evoab/methods/<id>/`, each a commented `method.yaml` plus `CARD.md`) are the
+three alone; everything else is a recipe over them, such as those in
+[`examples/recipes/`](../examples/recipes/).
 
-| Channel | The role reaches the robot by |
+| `act` | The agent session |
 |---|---|
-| `tools` | Native tool calls, reading each result before deciding |
-| `code` | Python programs against a generated robot API: Codex and Claude Code run them in their own terminal, every other agent through the `run_program` tool |
-| `action` | One stateless model request per action chunk (`abs_eef`, `delta_eef` or `joint_abs`), executed by the environment's controller |
+| `[tools]` | Calls tools and reads each result |
+| `[code]` | Runs programs with `run_program`; only skill reading stays a direct call |
+| `[action]` | No session: each inference is one stateless request that must return an action chunk (Astranomy's Direct form) |
+| `[tools, code]` | Calls tools directly or runs programs that call them |
+| `[tools, action]`, `[code, action]`, `[tools, code, action]` | The chunk tool (`emit_eef_actions` and similar) is one more call; its result has the measured state and current images |
+
+A recipe has **inputs**, one or more **roles** and the **loop** connecting them.
 
 ```yaml
-id: planner_direct
-label: Planner + Direct controller
-summary: A tool-calling planner splits the task; a Direct controller executes each sub-goal.
-paradigms: [orchestrate, direct]
-status: experimental
+id: tools_and_policy
+label: Tools and a VLA policy
+inputs: {depth: false}                 # optional; null keeps the environment's default
 roles:
-  planner:
-    channel: tools
+  main:
+    act: [tools]
     capabilities:
       - skills
-      - {id: scene, tools: [view_env_state, capture_scene]}
+      - {id: scene, tools: [view_env_state, capture_scene], options: {segmentation: false}}
+      - {id: hybrid, tools: [actor_act], options: {review: false}}
       - episode
-      - {id: delegate, options: {roles: [controller]}}
-    prompt: {append: "Split the task into short, verifiable sub-goals …"}
-  controller:
-    channel: action
-    action: {representation: abs_eef, horizon: [3, 15], history: [15, 7], max_calls: 6}
-loop: {entry: planner}
+    max_turns: 0
+loop: {entry: main}
 execution: {return_mode: immediate}
-parameters:
-  - {name: controller_calls, path: roles.controller.action.max_calls, type: integer}
 ```
 
-- **Capabilities** select tool modules (`skills`, `scene`, `gripper`, `hybrid`,
-  `episode`, ...) and optionally narrow them to some tools; `{id: X, optional: true}`
-  is skipped where an environment lacks it. `evoab methods components
-  --integration X` lists everything a recipe can name.
-- **Delegation**: `delegate` exposes other roles as `delegate_<role>(instruction)`;
-  the role runs with its own brain, channel and tools against the same episode and
-  returns a report.
-- **Episodes and experience**: `loop.episodes.repeat` runs several episodes;
-  `carry: [skills]` or `[programs]` moves them forward, `keep: success|always`
-  decides when they are promoted (`--experience-dir`, default
-  `<output>/experience/<method>/<integration>/`).
-- **Context**: `identity` (full history), `sliding_window`, `observation_window`
-  for tool and code roles; action roles see a stateless window of frames.
-- **Validation is offline and strict**: unknown fields, unreachable roles,
-  missing capabilities or tools fail before anything starts.
+| Part | Settings |
+|---|---|
+| `inputs` | `depth` (applied when EvoAB starts the environment) |
+| Role `act` | Any of `tools`, `code`, `action`; `action` settings (`representation`: `abs_eef`, `delta_eef`, `joint_abs`; `horizon`, `step_limits`, and `history` when acting only through action) |
+| Role `capabilities` | Tool modules, optionally narrowed (`tools`) and configured (`options`); `{id: X, optional: true}` is skipped where missing. `scene` has `segmentation` (SAM3 for `locate`); `hybrid`, the policy tool, has `binding` and `review` |
+| Role `prompt`, `max_turns`, `brain` | Method instructions, turn budget, an optional model preset or effort for this role |
+| `loop` | Entry role; `episodes.repeat`, `carry: [skills]` or `[programs]`, `keep: success\|always` |
+| `execution` | Return mode, resource scheduling, replanning ([architecture](architecture.md#scheduling)) |
+
+Every built-in `method.yaml` writes out its settings with a comment on each, so
+reading the file is the documentation. Change a value in a copy of the file, or
+for one run with `--set` and the value's dotted path; capabilities are addressed
+by id and values are read as YAML:
 
 ```bash
-evoab methods list --integration robodojo
-evoab methods show code_iterate          # card, recipe, parameters
-evoab methods graph planner_direct       # nodes and edges (JSON)
-evoab methods validate ./my_method/ --integration robodojo
-evoab run … --recipe agentic --set roles.main.context.policy=observation_window \
-  --set roles.main.capabilities.gripper.tools='[move, hold]'
+--set 'roles.main.act=[tools,action]'
+--set 'roles.main.action.horizon=[16,32]'
+--set 'roles.main.capabilities.gripper.tools=[move,hold]'
+--set inputs.depth=false
 ```
 
-**Add a method**: copy the closest method directory from `evoab/methods/`, edit
-`method.yaml`, put method instructions in `prompt.append` or `prompts/*.md`, write
-`CARD.md` (paper and code links, the paper's setting and numbers, what is and is
-not reproduced, a results table), validate against every target integration, run
-one episode and check `recipe.json` and `effective_prompt.md`. Run it with
-`--recipe ./my_method/` or add a root with `EVOAB_METHODS_DIR`. If the method needs
-a capability that does not exist, add a component ([architecture](architecture.md#extend-evoab))
-rather than special-casing the method.
+**Your own tools.** A Python function marked `@tool` is an agent tool: the
+docstring is the description the model sees, type hints are the arguments, and
+the first parameter, `robot`, calls the episode's other tools. Select the file
+with the `user_tools` capability; it works with any environment and way of acting.
+
+```python
+from evoab import tool
+from evoab.tools.gripper.pose import quaternion_to_rpy
+
+@tool
+def lift_by(robot, arm: str, height_m: float = 0.05) -> str:
+    """Raise one arm's grasp site straight up by height_m metres, keeping its orientation."""
+    pose = robot.view_env_state()["state"]["arms"][arm]["control_pose"]   # position + wxyz quaternion
+    x, y, z = pose["position"]
+    robot.move(targets=[{"arm": arm, "pose": [x, y, z + height_m, *quaternion_to_rpy(pose["quaternion"])]}])
+    return "lifted"
+```
+
+```yaml
+capabilities: [skills, scene, gripper, episode, {id: user_tools, options: {file: my_tools.py}}]
+```
+
+A tool returns text, a dict, a PIL image or `(text, [images])`; a failing inner
+call reaches the model as this tool's error. See `examples/tools/lift.py`.
+
+`delegate` exposes other roles as `delegate_<role>(instruction)`: the role runs
+with its own brain, ways of acting and tools against the same episode and returns a
+report. Validation is offline and strict: unknown fields, unreachable roles and
+missing capabilities fail before anything starts.
+
+```bash
+evoab methods list --benchmark calvin         # ids and where each method.yaml lives
+evoab methods components --benchmark calvin
+evoab methods validate ./my_method.yaml --benchmark calvin
+```
+
+**Add a method**: copy the closest `method.yaml` or example recipe, choose `act`
+and capabilities, put instructions in `prompt.append`, record the paper in
+`references`, validate against every target benchmark, run one episode and
+check `recipe.json` and `effective_prompt.md`. Run it with `--recipe ./my_method.yaml`
+or add a root with `EVOAB_METHODS_DIR`. If it needs something missing, add a component
+([architecture](architecture.md#extend-evoab)), never special-case the method.
+
+For a prepared episode that supports live robot state, the `scene` capability
+exposes `get_robot_status`. It reads named joint angles in radians, end-effector
+poses with their control frames, normalized gripper openings, and a measurement
+timestamp. It captures no images and advances no action steps. LIBERO,
+LIBERO-PRO, CALVIN, and R1 Lite support the tool. Hardware feedback that fails
+the configured freshness checks returns an error. Use `view_env_state` to read
+a saved record. Generic Gym manifests currently expose recorded observations.
+
+The `move` tool also supports stationary arm and gripper operations. To hold all
+arms, call `move` with optional `steps` and no targets. To grasp or release,
+provide `targets` with the arm name and `gripper: "close"` or
+`gripper: "open"`, leaving out the pose. For example,
+`{"targets":[{"arm":"left","gripper":"open"}],"steps":6}` opens the left
+gripper while holding both arms. The controller resolves held poses at dispatch
+on the R1 Lite hardware service. Existing recipes and SDK calls should replace
+standalone `grasp`, `release`, and `hold` calls with these `move` arguments.
 
 ## Results
 
-Each run writes a directory under `--output-dir`:
+Each run writes a directory under `--output-dir`. The append-only
+`trajectory.jsonl` holds run events, the native outcome, the run summary
+(including aggregated `usage` and `usage_by_source` across agent rounds, Direct
+inferences, delegated roles, chunk reviews and observation auto-prompting), and
+the verification verdict (with its own `usage` when model-backed verification
+is enabled). Each new record begins with a readable
+English `label`, such as `Tool · move · Receipt` or `Verification Result`.
+The `type` field identifies the event schema. For `AgentActivity`, the original
+activity title is stored as `activity_label` in new records. Older runs may
+store it in `label`. The directory also contains `recipe.json`,
+`effective_prompt.md` and `tools.json` (the agent's prompt and tools), content-addressed `images/` and
+`artifacts/`, `roles/NNN_<role>/` for delegations and `direct/` for action-chunk
+requests. `evoab replay ./runs` replays saved runs in the browser without a model.
 
-| File | Contents |
-|---|---|
-| `result.json` | Configuration summary, recipe, outcome (`task_success`, `agent_finished`, `accepted`, `failure_category`) |
-| `recipe.json`, `effective_prompt.md`, `tools.json` | The compiled recipe, the prompt and the tool schemas the agent saw |
-| `trajectory.jsonl` | Agent and tool events with image references |
-| `images/`, `artifacts/` | Content-addressed images and other artifacts |
-| `roles/NNN_<role>/` | Records of delegated role runs |
-| `direct/` | Requests and replies of each Direct inference |
+To exercise the verifier transport, start the stub in a separate terminal with
+a shared directory containing the session files and environment image archive.
 
 ```bash
-evoab monitor --run-dir ./runs --port 8765    # replay saved runs, no model needed
+python -m evoab.servers.verifier.server --runs-root ./outputs --port 18780
 ```
+
+Add `--verifier-url http://127.0.0.1:18780` to `evoab run`, or set
+`SessionConfig.verifier_url` in the Python SDK. This option uses the EvoAB
+Session lifecycle. Use the same absolute filesystem paths on the service hosts.
+Restart the benchmark container after updating the mounted EvoAB checkout so
+its environment service publishes recorded image paths. For a wheel-based
+runtime, rebuild with the updated wheel. Each `observation_sampled` row in `trajectory.jsonl` identifies its
+native step, capture time, snapshot manifest and per-camera PNG paths.
+
+The stub exercises queueing, file access, durable append and completion
+acknowledgement. Its `verification.backend` is `stub` and its placeholder
+verdict is `insufficient_evidence`. The native evaluator supplies the task
+score. `--verifier-timeout-s` defaults to 30 seconds. When completion cannot
+be confirmed, the run reports a nonzero exit code. Inspect `trajectory.jsonl` for
+the latest persisted verification status. A queued job can finish after the
+request times out.
+
+For visual verification, configure a preset for a hosted model API that accepts
+text and image inputs. The worker uses the provider URL, model ID and credentials
+from EvoAB's model configuration. Install the agent extra in the worker's
+environment. For a preset named `verifier-api`, start the worker as follows.
+See [Models](#models) for provider and preset setup.
+
+```bash
+python -m evoab.servers.verifier.server --runs-root ./outputs --model-preset verifier-api
+```
+
+The worker sends the API the task, native outcome summary, up to 32 execution
+events, and every PNG from every recorded camera group in native-step order.
+The approximately 400 ms cadence comes from the simulation environment. For
+long episodes the worker carries cited observations from one request into the
+next. The final request produces the verdict. By default each request carries
+up to four groups and twelve images. Adjust the per-request limits with
+`--max-camera-groups` and `--images-per-request`. The worker splits large
+groups across requests so every view is included.
+It appends the verdict and cited event references to `trajectory.jsonl`.
+The model can return an empty list of event citations. The worker still records
+the diagnosis with a reference to the native verdict and acknowledges completion.
+A boolean native verdict determines the score. When `task_success` is null or
+absent, the worker skips model analysis and records `backend: skipped` and
+`result: insufficient_evidence` in the completed verification.
+Set the Session's `--verifier-timeout-s` to cover queueing and the API response time.
 
 ## Python SDK
 
@@ -234,13 +300,13 @@ evoab monitor --run-dir ./runs --port 8765    # replay saved runs, no model need
 from evoab import AgentConfig, SessionConfig, run
 
 result = run(SessionConfig(
-    integration="robodojo", env_url="http://127.0.0.1:18760", no_sam3=True,
-    recipe="planner_direct", recipe_overrides={"controller_calls": 4},
+    benchmark="calvin", env_url="http://127.0.0.1:18760",
+    recipe="code", recipe_overrides={"roles.main.act": ["tools", "code"]},
     agent=AgentConfig(model="my-model"),
 ))
 print(result.task_success)
 ```
 
-`Session(SessionConfig(...))` gives direct access to the episode's tools for a
-custom strategy; `setup()` and `deploy()` prepare and start runtimes from Python.
-Examples live in [`examples/sdk/`](../examples/sdk/).
+`Session(SessionConfig(...))` gives direct access to the episode's tools;
+`pull_image(ImageConfig(benchmark=...))` and `deploy(DeploymentConfig(...))` pull a benchmark image and start its container. Examples are in
+[`examples/sdk/`](../examples/sdk/).

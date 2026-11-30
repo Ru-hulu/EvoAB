@@ -4,8 +4,8 @@ import os
 from uuid import uuid4
 from pathlib import Path
 
-from evoab.execution.scheduler import ToolExecutionPolicy
-from evoab.services.environment.contracts import RequestRejected
+from evoab.runtime.scheduler import ToolExecutionPolicy
+from evoab.envs.protocol.contracts import RequestRejected
 from evoab.tools.toolkit import ToolOutput, ToolProvider, ToolSpec, bind_tools, schema
 
 RESOURCES = Path(__file__).resolve().parents[1] / "resources"
@@ -64,9 +64,6 @@ class SkillTools(ToolProvider):
     def get_tools(self):
         tools = self._bind_tools(skill_writing=self.skill_writing)
         return tools if self.names is None else [tool for tool in tools if tool.name in self.names]
-
-    def get_declared_tools(self):
-        return self._bind_tools(skill_writing=True)
 
     def _bind_tools(self, *, skill_writing):
         return bind_tools(tool_specs(self.namespace, skill_writing=skill_writing), provider_id=self.provider_id,

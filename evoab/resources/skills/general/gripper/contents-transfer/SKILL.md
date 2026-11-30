@@ -23,8 +23,8 @@ pouring its contents.
 
 Inspect the receiver, remaining source contents and visible spills together.
 An empty source alone does not prove delivery to the intended destination.
-When flow is correctly directed in a step-driven environment, use hold to advance
-physics and observe between intervals. Job-wait tools wait for submitted work;
+When flow is correctly directed in a step-driven environment, call `move` with
+`steps` and no targets to advance physics and observe between intervals. Job-wait tools wait for submitted work;
 read-only observations do not themselves advance a stepped transfer. In a
 continuously running environment, account for elapsed time and observation latency.
 

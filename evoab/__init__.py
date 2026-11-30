@@ -1,4 +1,4 @@
-"""evoab — A robot agent built on Codex and Claude Code."""
+"""evoab — an open platform for robot-use agents."""
 
 from importlib.metadata import PackageNotFoundError, version
 
@@ -29,13 +29,14 @@ _EXPORTS = {
     "ToolClient": ("tools.client", "ToolClient"),
     "ToolJob": ("tools.client", "ToolJob"),
     "ToolOutput": ("tools.toolkit", "ToolOutput"),
-    "RunResult": ("artifacts.records", "RunResult"),
-    "RunRecord": ("artifacts.records", "RunRecord"),
-    "SetupConfig": ("services.deployment.config", "SetupConfig"),
-    "DeploymentConfig": ("services.deployment.config", "DeploymentConfig"),
-    "Deployment": ("services.deployment.manager", "Deployment"),
-    "setup": ("services.deployment.setup", "setup"),
-    "deploy": ("services.deployment.manager", "start_deployment"),
+    "tool": ("tools.user", "tool"),
+    "RunResult": ("records.artifacts.records", "RunResult"),
+    "RunRecord": ("records.artifacts.records", "RunRecord"),
+    "ImageConfig": ("envs.docker.config", "ImageConfig"),
+    "DeploymentConfig": ("envs.docker.config", "DeploymentConfig"),
+    "Deployment": ("envs.docker.manager", "Deployment"),
+    "pull_image": ("envs.docker.setup", "pull_image"),
+    "deploy": ("envs.docker.manager", "start_deployment"),
 }
 __all__ = ["__version__", *_EXPORTS]
 
