@@ -15,6 +15,7 @@ Quaternion = tuple[FiniteFloat, FiniteFloat, FiniteFloat, FiniteFloat]
 LIVE_ROBOT_STATE = "live_robot_state"
 HOLD_CURRENT_POSE = "hold_current_pose"
 POSE_PATH_IK = "pose_path_ik"
+POSE_PATH_COLLISION = "pose_path_collision"
 
 
 class Contract(BaseModel):
@@ -224,10 +225,11 @@ class PreviewRequest(Contract):
 
 
 class PosePathCheckRequest(Contract):
-    """An ordered sequence of complete control-frame poses, bound to a measured state."""
+    """An ordered pose path and optional normalized gripper goals, bound to a measured state."""
 
     waypoints: list[dict[str, Pose]] = Field(min_length=1, max_length=24)
     start: StateMeasurement
+    grippers: dict[str, Annotated[FiniteFloat, Field(ge=0, le=1)]] = Field(default_factory=dict)
 
 
 class PosePathFailure(Contract):

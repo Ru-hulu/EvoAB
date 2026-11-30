@@ -16,10 +16,10 @@ def _create_session(context):
 
 
 def get_integration_spec():
-    from evoab.envs.gripper import DIRECT_IK_TOOL_MODULES
+    from evoab.envs.gripper import DIRECT_SAFETY_TOOL_MODULES
     from evoab.envs.simulation import build_simulation_spec
 
     spec = build_simulation_spec(BENCHMARK_NAME)
     spec.create_session = _create_session
-    spec.tool_modules = DIRECT_IK_TOOL_MODULES
+    spec.tool_modules = DIRECT_SAFETY_TOOL_MODULES
     return spec

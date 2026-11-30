@@ -98,7 +98,8 @@ class EnvironmentClient:
         return self._post("previews", request)
 
     def check_pose_path(self, request: PosePathCheckRequest) -> PosePathCheckReply:
-        body = self._request("POST", "pose-path-checks", request.model_dump_json().encode(), read_only=True)
+        body = self._request("POST", "pose-path-checks",
+                             request.model_dump_json(exclude_defaults=True).encode(), read_only=True)
         result = PosePathCheckReply.model_validate_json(body)
         if result.state_version != request.start.state.state_version:
             raise ValueError("Pose path check result is stale")

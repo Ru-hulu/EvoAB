@@ -19,6 +19,7 @@ from evoab.envs.protocol.contracts import (
     FinishRequest,
     HOLD_CURRENT_POSE,
     LIVE_ROBOT_STATE,
+    POSE_PATH_COLLISION,
     POSE_PATH_IK,
     PosePathCheckReply,
     PosePathCheckRequest,
@@ -63,13 +64,14 @@ class EnvironmentService:
         self._check_pose_path: Callable[[PosePathCheckRequest], PosePathFailure | None] | None = (
             getattr(backend, "check_pose_path", None)
         )
-        # A backend that evaluates contacts reports it here; the reply carries the coverage to tools.
-        # Hosting wrappers proxy attributes through callables, so ask with a call.
         checks_collisions = getattr(backend, "checks_pose_path_collisions", None)
-        self._collision_checked = bool(checks_collisions()) if checks_collisions is not None else False
-        if (self._check_pose_path is not None and self._measure_state is not None
-                and POSE_PATH_IK not in self._info.capabilities):
-            self._info.capabilities.append(POSE_PATH_IK)
+        self._collision_checked = False
+        if self._check_pose_path is not None and self._measure_state is not None:
+            if POSE_PATH_IK not in self._info.capabilities:
+                self._info.capabilities.append(POSE_PATH_IK)
+            self._collision_checked = checks_collisions is not None and checks_collisions()
+            if self._collision_checked and POSE_PATH_COLLISION not in self._info.capabilities:
+                self._info.capabilities.append(POSE_PATH_COLLISION)
         # Publish integration-owned static resources before any host exposes episode info.
         # This also covers prepared/batched hosts that do not use the standalone server.
         metadata = self._info.environment.metadata

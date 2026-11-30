@@ -12,19 +12,19 @@
   `evoab runs list|show`, `evoab usage`, and Studio now report native agent
   and mixed-mode runs accurately instead of zero.
 
-- `check_move_feasibility` reports `safe` and, on the R1 Lite MuJoCo adapter,
-  checks contacts at every nominal waypoint and along the joint-space segment
-  between them. A contact that penetrates deeper than at the measured start, or
-  a new one, returns `failure.reason: collision`; `collision_checked` says
-  whether the backend evaluated contacts, and the check stays read-only.
-  **Migration:** clients that read the tool's `kinematically_feasible` field
-  read `safe` instead.
+- R1 Lite MuJoCo exposes read-only `check_move` with the same arguments as
+  `move`. The check reports `safe`, the measured state version, and the first
+  failed waypoint when available. It checks IK, joint limits, and sampled robot
+  contacts, including the gripper fingers. Upgrade and restart the simulator
+  service to advertise collision checking.
+  MuJoCo callers migrating from `check_move_feasibility` and its
+  `kinematically_feasible` result should use `check_move` and `safe`.
 
 - R1 Lite hardware workspace bounds are optional per arm. Keep a configured
   arm's section to enforce its existing XYZ limits. Remove its entire
   `[workspace.left]` or `[workspace.right]` section to omit that limit.
 
-- R1 Lite simulation and configured hardware sessions expose the read-only
+- Configured R1 Lite hardware sessions expose the read-only
   `check_move_feasibility` tool. To enable it on hardware, add the calibrated
   URDF and SDK frame links under `[kinematics]` in the hardware TOML and restart
   the service. The pose path protocol now takes the measured `start` state in

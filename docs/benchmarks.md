@@ -210,22 +210,23 @@ both grippers, and one RGB scene camera. `stack_blocks` is an EvoAB tabletop
 task. Its native outcome requires the red block to rest on the blue block
 after release.
 
-The `gripper` capability also offers `check_move_feasibility` when the service
-advertises pose path IK. It accepts the same arguments as `move` and checks
-nominal arm waypoints in order using the native IK solver. Each waypoint seeds
-the next with its solved joints. The result reports `safe`, `collision_checked`,
-the checked `state_version`, and the arm, zero-based waypoint index and reason
-for the first failure. The R1 Lite MuJoCo adapter also checks contacts at every
-waypoint and joins adjacent waypoints with the nominal joint-space segment,
-sampled about every 5 mm of grasp-site travel. A contact that penetrates more
-than 0.1 mm deeper than at the measured start and does not involve a free body
-the robot already touches reports `collision`.
+The `gripper` capability offers `check_move` when the service advertises pose
+path collision checking. It accepts the same arguments and defaults as `move`
+and reuses its waypoint generation and native IK solver. The result reports
+`safe`, `collision_checked`, the checked `state_version`, and the reason for the
+first failure with its arm and zero-based waypoint index when available.
 Exhausting `max_steps` before the nominal goal returns `step_budget_exhausted`.
-The check leaves the episode state unchanged and assumes ideal tracking.
-Dynamics, gripper travel and continuous collision detection remain outside the
-check; a backend without collision geometry, such as the hardware kinematics
-model, reports `collision_checked: false`. Restart an older simulator service
-to expose the tool.
+
+The simulator checks each solved waypoint and samples the joint-space segments
+between waypoints, including the first segment from measured state. Samples are
+spaced by at most 0.02 rad per arm joint and 2 mm per finger joint. The check
+interpolates the gripper goals from the measured openings during the first
+segment. A robot contact that penetrates more than 0.1 mm deeper than at the
+measured start returns `collision`, with an allowance for the opposing pads of
+the same gripper to meet during closure. The check assumes ideal tracking, samples
+contacts discretely and holds scene objects at their measured poses. The robot
+state and simulation step count stay unchanged. Restart an older simulator
+service to expose the tool.
 
 On the remote Linux simulation runner, install Python 3.11 or newer and an
 offscreen OpenGL provider. For example, use `libosmesa6` on Debian or Ubuntu.
@@ -286,7 +287,8 @@ for that **same** frame, including an empty label when the frame has been
 verified separately. Override `scene_topic` if the compressed head RGB
 topic differs on the installed SDK. Run a read-only probe first.
 
-To expose `check_move_feasibility` during a hardware episode, install MuJoCo in
+The hardware `check_move_feasibility` tool checks arm kinematics. To expose it
+during a hardware episode, install MuJoCo in
 the EvoAB environment with `uv pip install mujoco==3.3.7` and add the
 installed robot's calibrated, expanded URDF to the hardware configuration.
 The path is relative to the TOML file unless absolute.

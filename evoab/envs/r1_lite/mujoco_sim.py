@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
@@ -121,56 +122,51 @@ class Arm(KinematicArm):
 
 
 class PosePathCollision:
-    """Read-only contact check for one joint configuration of a nominal path.
+    """Sample nominal joint segments in scratch MuJoCo data.
 
-    A contact counts when it penetrates more than the measured start does, involves
-    robot geometry and is not a free body the robot already touches. Free bodies the
-    robot touches at the start are treated as carried and ignored for the whole
-    path. The check uses its own ``MjData`` so the episode state and step count
-    stay unchanged.
+    A robot contact counts when it penetrates farther than at the measured start.
+    Scene bodies remain at their measured poses throughout the check.
     """
 
     PENETRATION_M = 1e-4
-    SIDES = ("left", "right")
+    ARM_SAMPLE_RAD = 0.02
+    FINGER_SAMPLE_M = 0.002
 
-    def __init__(self, model: mujoco.MjModel, sites: dict[str, int], seed: np.ndarray):
+    def __init__(self, model: mujoco.MjModel, arms: dict[str, Arm], seed: np.ndarray,
+                 grippers: dict[str, float]):
         self.model = model
-        self.sites = sites
+        self.sites = {side: arm.site for side, arm in arms.items()}
         self.data = mujoco.MjData(model)
-        self.free_bodies = {body for body in range(model.nbody) if self._is_free(body)}
-        # Robot links are the bodies between each grasp site and the world, so static
-        # obstacles in the scene never pass as robot geometry.
-        robot_bodies = set()
-        for site in sites.values():
-            body = int(model.site_bodyid[site])
-            while body != 0 and body not in robot_bodies:
-                robot_bodies.add(body)
-                body = int(model.body_parentid[body])
-        self.robot_geoms = {geom for geom in range(model.ngeom) if int(model.geom_bodyid[geom]) in robot_bodies}
+        self.arm_qpos = np.concatenate([arm.qpos for arm in arms.values()])
+        self.finger_qpos = np.concatenate([arm.finger_qpos for arm in arms.values()])
+        self.finger_target = np.concatenate([
+            FINGER_TRAVEL * grippers[side] if side in grippers else seed[arm.finger_qpos]
+            for side, arm in arms.items()
+        ])
+        self.opposing_fingers = {
+            frozenset(int(model.jnt_bodyid[joint]) for joint in model.actuator_trnid[arm.finger_drives, 0])
+            for arm in arms.values()
+        }
+        # Include the whole robot subtree, including fingers that branch off the grasp site chain.
+        roots = {self._root(int(model.site_bodyid[site])) for site in self.sites.values()}
+        self.robot_geoms = {geom for geom, body in enumerate(model.geom_bodyid) if self._root(int(body)) in roots}
         self.side_geoms = {}
         for geom in self.robot_geoms:
             body = self._body_name(geom)
-            for side in self.SIDES:
+            for side in arms:
                 if body.startswith(f"{side}_"):
                     self.side_geoms[geom] = side
                     break
         self._load(seed)
-        contacts = list(self.data.contact[:self.data.ncon])
-        # Baseline penetration per pair: a later configuration must go deeper, not just touch again.
-        self.baseline = {
-            frozenset((int(contact.geom1), int(contact.geom2))): max(0.0, -float(contact.dist))
-            for contact in contacts
-        }
-        self.carried = {
-            body for contact in contacts
-            for body in (int(model.geom_bodyid[contact.geom1]), int(model.geom_bodyid[contact.geom2]))
-            if body in self.free_bodies
-            and (int(contact.geom1) in self.robot_geoms or int(contact.geom2) in self.robot_geoms)
-        }
+        self.baseline = {}
+        for contact in self.data.contact[:self.data.ncon]:
+            pair = frozenset((int(contact.geom1), int(contact.geom2)))
+            self.baseline[pair] = max(self.baseline.get(pair, 0.0), -float(contact.dist))
 
-    def _is_free(self, body: int) -> bool:
-        start, count = int(self.model.body_jntadr[body]), int(self.model.body_jntnum[body])
-        return count > 0 and int(self.model.jnt_type[start]) == int(mujoco.mjtJoint.mjJNT_FREE)
+    def _root(self, body: int) -> int:
+        while parent := int(self.model.body_parentid[body]):
+            body = parent
+        return body
 
     def _body_name(self, geom: int) -> str:
         body = int(self.model.geom_bodyid[geom])
@@ -180,7 +176,21 @@ class PosePathCollision:
         self.data.qpos[:] = seed
         mujoco.mj_forward(self.model, self.data)
 
-    def __call__(self, seed: np.ndarray) -> str | None:
+    def check_segment(self, previous: np.ndarray, current: np.ndarray) -> str | None:
+        start = previous.copy()
+        finish = current.copy()
+        start[self.finger_qpos] = self.data.qpos[self.finger_qpos]
+        finish[self.finger_qpos] = self.finger_target
+        delta = finish - start
+        arm_travel = float(np.max(np.abs(delta[self.arm_qpos])))
+        finger_travel = float(np.max(np.abs(delta[self.finger_qpos])))
+        samples = max(1, math.ceil(max(arm_travel / self.ARM_SAMPLE_RAD, finger_travel / self.FINGER_SAMPLE_M)))
+        for step in range(1, samples + 1):
+            if (side := self.check_configuration(start + delta * (step / samples))) is not None:
+                return side
+        return None
+
+    def check_configuration(self, seed: np.ndarray) -> str | None:
         self._load(seed)
         for contact in self.data.contact[:self.data.ncon]:
             depth = -float(contact.dist)
@@ -191,8 +201,9 @@ class PosePathCollision:
                 continue
             if geom1 not in self.robot_geoms and geom2 not in self.robot_geoms:
                 continue
-            if (int(self.model.geom_bodyid[geom1]) in self.carried
-                    or int(self.model.geom_bodyid[geom2]) in self.carried):
+            bodies = frozenset(int(self.model.geom_bodyid[geom]) for geom in (geom1, geom2))
+            if bodies in self.opposing_fingers:
+                # The opposing pads meet at the commanded closed position.
                 continue
             side = self.side_geoms.get(geom1) or self.side_geoms.get(geom2)
             if side is not None:
@@ -279,9 +290,11 @@ class R1Lite:
                         raise RequestRejected(f"{side} joint target exceeds the model limits")
 
     def check_pose_path(self, request: PosePathCheckRequest) -> PosePathFailure | None:
+        if request.grippers.keys() - self.arms.keys():
+            raise RequestRejected("Gripper targets must name supported arms")
         seed = self.data.qpos.copy()
-        collision = PosePathCollision(self.model, {side: arm.site for side, arm in self.arms.items()}, seed)
-        return self.ik.check_path(request.waypoints, seed, collision=collision)
+        collision = PosePathCollision(self.model, self.arms, seed, request.grippers)
+        return self.ik.check_path(request.waypoints, seed, collision=collision.check_segment)
 
     def step_pose(self, command: PoseCommand) -> StepReceipt:
         if self.ended:

@@ -4,7 +4,7 @@ from __future__ import annotations
 from evoab.agent.context.prompt import PromptContribution
 from evoab.runtime.scheduler import ToolExecutionPolicy
 from evoab.envs.protocol.contracts import (
-    LIVE_ROBOT_STATE, POSE_PATH_IK, EpisodeInfo, PosePathCheckRequest, RequestRejected,
+    LIVE_ROBOT_STATE, POSE_PATH_COLLISION, POSE_PATH_IK, EpisodeInfo, PosePathCheckRequest, RequestRejected,
 )
 from evoab.tools.toolkit import ActionOutcome, ToolOutput, ToolProvider, ToolSpec, bind_tools, schema
 from evoab.tools.gripper.contracts import MOTION_PROFILES, MoveRequest, StationaryRequest, motion_profiles
@@ -17,7 +17,12 @@ POSE6 = {"type": "array", "items": {"type": "number"}, "minItems": 6, "maxItems"
          "description": "Absolute world grasp-site [x,y,z,roll,pitch,yaw]; metres and fixed-axis XYZ radians, R=Rz(yaw)@Ry(pitch)@Rx(roll)."}
 OPENING = {"type": "number", "minimum": 0, "maximum": 1, "description": "Normalized opening: 0=closed, 1=open."}
 NAMES = ("move",)
+CHECK_MOVE = "check_move"
 CHECK_MOVE_FEASIBILITY = "check_move_feasibility"
+CHECK_CAPABILITIES = {
+    CHECK_MOVE: {LIVE_ROBOT_STATE, POSE_PATH_IK, POSE_PATH_COLLISION},
+    CHECK_MOVE_FEASIBILITY: {LIVE_ROBOT_STATE, POSE_PATH_IK},
+}
 GRIPPER_COMMANDS = {"close": 0.0, "open": 1.0}
 # Motion stops after which the requested action did not finish as planned.
 INCOMPLETE_STOPS = frozenset({"planning_rejected", "unsafe_motion", "tracking_interrupted", "native_end",
@@ -32,6 +37,7 @@ def tool_policies(names=NAMES):
     policies = {
         "move": ToolExecutionPolicy(resource_key="episode", return_mode="background",
                                     concurrency="exclusive", mutates_world=True),
+        CHECK_MOVE: ToolExecutionPolicy(resource_key="episode", concurrency="exclusive"),
         CHECK_MOVE_FEASIBILITY: ToolExecutionPolicy(resource_key="episode", concurrency="exclusive"),
     }
     return {name: policies[name] for name in names}
@@ -100,10 +106,11 @@ class GripperTools(ToolProvider):
     provider_id = "gripper"
 
     def __init__(self, episode, *, names=NAMES):
-        if not names or len(set(names)) != len(names) or not set(names) <= {*NAMES, CHECK_MOVE_FEASIBILITY}:
+        if not names or len(set(names)) != len(names) or not set(names) <= {*NAMES, *CHECK_CAPABILITIES}:
             raise ValueError("Select distinct supported gripper tools")
-        can_check = {LIVE_ROBOT_STATE, POSE_PATH_IK}.issubset(getattr(episode.description, "capabilities", ()))
-        self.names = tuple(name for name in names if name != CHECK_MOVE_FEASIBILITY or can_check)
+        capabilities = set(getattr(episode.description, "capabilities", ()))
+        self.names = tuple(name for name in names if name not in CHECK_CAPABILITIES
+                           or CHECK_CAPABILITIES[name] <= capabilities)
         self.episode = episode
         self.opening_models = episode.description.environment.metadata.get("gripper_opening_models", {})
 
@@ -134,18 +141,22 @@ class GripperTools(ToolProvider):
                            profiles=motion_profiles(metadata.get("motion_profiles")),
                            normalized_opening_tolerance=normalized_opening_tolerance(metadata),
                            execution=motion_execution(metadata))
+        if CHECK_MOVE in self.names:
+            specs.append(ToolSpec(
+                CHECK_MOVE,
+                "Check IK, joint limits and sampled contacts for a nominal move from measured state. "
+                "Accepts the same arguments as move and commands no motion. Returns safe and the "
+                "checked state_version. On failure, returns the reason and, when available, the arm "
+                "and zero-based waypoint index. The check assumes ideal tracking and fixed scene objects.",
+                specs[0].input_schema, readonly=True,
+            ))
         if CHECK_MOVE_FEASIBILITY in self.names:
             specs.append(ToolSpec(
                 CHECK_MOVE_FEASIBILITY,
-                "Check IK, joint limits and, where the backend supports it, contacts along the "
-                "nominal arm waypoints of a move, starting at the measured pose and assuming ideal "
-                "tracking. Accepts the same arguments as move. Returns safe, collision_checked and "
-                "the checked state_version. On failure, failure identifies the arm, zero-based "
-                "waypoint index, and reason; a contact that penetrates deeper than at the measured "
-                "start reports collision. If the step budget ends before the target, the reason is "
-                "step_budget_exhausted. This check commands no motion and samples the nominal "
-                "joint-space path about every 5 mm of grasp-site travel; it is not continuous "
-                "collision detection.",
+                "Check IK and joint limits along the nominal arm waypoints of a move. Accepts the "
+                "same arguments as move and commands no motion. Returns kinematically_feasible and "
+                "the checked state_version. On failure, returns the reason and, when available, the "
+                "arm and zero-based waypoint index. The check covers arm kinematics only.",
                 specs[0].input_schema, readonly=True,
             ))
         return bind_tools([spec for spec in specs if spec.name in self.names], provider_id=self.provider_id,
@@ -320,23 +331,40 @@ class GripperTools(ToolProvider):
                                         cameras=self._action_cameras([target.arm for target in request.targets]),
                                         opening_feedback=opening_feedback)
 
+    def check_move(self, **arguments) -> ToolOutput:
+        return self._check_move_path(arguments, check_collisions=True)
+
     def check_move_feasibility(self, **arguments) -> ToolOutput:
+        return self._check_move_path(arguments, check_collisions=False)
+
+    def _check_move_path(self, arguments, *, check_collisions: bool) -> ToolOutput:
         request, _ = self._motion_request(**arguments)
         self.episode.require_active()
         start = self.episode.env.measure_state()
         waypoints, reaches_goal = nominal_pose_path(self.episode.description.environment, start.state, request)
-        result = self.episode.env.check_pose_path(PosePathCheckRequest(waypoints=waypoints, start=start))
-        safe = result.failure is None and reaches_goal
+        grippers = {}
+        if check_collisions:
+            grippers = {name: arm.gripper_command for name, arm in start.state.arms.items()}
+            if isinstance(request, StationaryRequest):
+                grippers.update(request.grippers)
+            else:
+                grippers.update({target.arm: target.gripper for target in request.targets if target.gripper is not None})
+        result = self.episode.env.check_pose_path(PosePathCheckRequest(waypoints=waypoints, start=start, grippers=grippers))
+        feasible = result.failure is None and reaches_goal
         evidence = {
-            "safe": safe,
-            "collision_checked": result.collision_checked,
             "state_version": result.state_version,
             "solved_waypoints": result.solved_waypoints,
         }
+        if check_collisions:
+            evidence.update(safe=feasible and result.collision_checked, collision_checked=result.collision_checked)
+        else:
+            evidence["kinematically_feasible"] = feasible
         if result.failure is not None:
             evidence["failure"] = result.failure.model_dump(mode="json")
         elif not reaches_goal:
             evidence["failure"] = {"reason": "step_budget_exhausted"}
+        elif check_collisions and not result.collision_checked:
+            evidence["failure"] = {"reason": "collision_check_unavailable"}
         return ToolOutput(extra=evidence)
 
     def _action_cameras(self, arms):

@@ -46,10 +46,12 @@ def gripper_module(names=gripper.NAMES) -> ToolModule:
 
 GRIPPER_MODULE = gripper_module()
 GRIPPER_IK_MODULE = gripper_module((*gripper.NAMES, gripper.CHECK_MOVE_FEASIBILITY))
+GRIPPER_SAFETY_MODULE = gripper_module((*gripper.NAMES, gripper.CHECK_MOVE))
 
 #: Modules a Direct gripper environment can assemble; recipes select among them.
 DIRECT_TOOL_MODULES = (SKILLS_MODULE, SCENE_MODULE, GRIPPER_MODULE, EPISODE_MODULE)
 DIRECT_IK_TOOL_MODULES = (SKILLS_MODULE, SCENE_MODULE, GRIPPER_IK_MODULE, EPISODE_MODULE)
+DIRECT_SAFETY_TOOL_MODULES = (SKILLS_MODULE, SCENE_MODULE, GRIPPER_SAFETY_MODULE, EPISODE_MODULE)
 #: Gripper environments with an actor binding also offer Hybrid collaboration.
 HYBRID_TOOL_MODULES = (SKILLS_MODULE, SCENE_MODULE, GRIPPER_MODULE, HYBRID_MODULE, EPISODE_MODULE)
 
