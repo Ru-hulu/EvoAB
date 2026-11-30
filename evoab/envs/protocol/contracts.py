@@ -233,13 +233,15 @@ class PosePathCheckRequest(Contract):
 class PosePathFailure(Contract):
     arm: str
     waypoint_index: int = Field(ge=0, strict=True)
-    reason: Literal["ik_no_solution", "joint_limits"]
+    reason: Literal["ik_no_solution", "joint_limits", "collision"]
 
 
 class PosePathCheckReply(Contract):
     state_version: int = Field(ge=0, strict=True)
     solved_waypoints: int = Field(ge=0, strict=True)
     failure: PosePathFailure | None = None
+    # Whether the backend also evaluated contacts along the path; False means kinematics only.
+    collision_checked: bool = False
 
 
 class GoalRegionRequest(Contract):

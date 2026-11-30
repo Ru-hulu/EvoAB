@@ -213,12 +213,17 @@ after release.
 The `gripper` capability also offers `check_move_feasibility` when the service
 advertises pose path IK. It accepts the same arguments as `move` and checks
 nominal arm waypoints in order using the native IK solver. Each waypoint seeds
-the next with its solved joints. The result reports `kinematically_feasible`,
+the next with its solved joints. The result reports `safe`, `collision_checked`,
 the checked `state_version`, and the arm, zero-based waypoint index and reason
-for a failed IK check. Exhausting `max_steps` before the nominal goal returns
-`step_budget_exhausted`. The check leaves the episode state unchanged and
-assumes ideal tracking. Collision, dynamics and gripper travel are outside
-the kinematic check. Restart an older simulator service to expose the tool.
+for the first failure. The R1 Lite MuJoCo adapter also checks contacts at every
+waypoint: a new penetrating contact that is absent at the measured start and
+does not involve a free body the robot already holds reports `collision`.
+Exhausting `max_steps` before the nominal goal returns `step_budget_exhausted`.
+The check leaves the episode state unchanged and assumes ideal tracking.
+Dynamics, gripper travel and the swept volume between waypoints are outside the
+check; a backend without collision geometry, such as the hardware kinematics
+model, reports `collision_checked: false`. Restart an older simulator service
+to expose the tool.
 
 On the remote Linux simulation runner, install Python 3.11 or newer and an
 offscreen OpenGL provider. For example, use `libosmesa6` on Debian or Ubuntu.

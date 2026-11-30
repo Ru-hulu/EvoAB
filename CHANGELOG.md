@@ -12,6 +12,13 @@
   `evoab runs list|show`, `evoab usage`, and Studio now report native agent
   and mixed-mode runs accurately instead of zero.
 
+- `check_move_feasibility` reports `safe` and, on the R1 Lite MuJoCo adapter,
+  checks contacts at every nominal waypoint. A new penetrating contact with
+  robot geometry returns `failure.reason: collision`; `collision_checked` says
+  whether the backend evaluated contacts, and the check stays read-only.
+  **Migration:** clients that read the tool's `kinematically_feasible` field
+  read `safe` instead.
+
 - R1 Lite hardware workspace bounds are optional per arm. Keep a configured
   arm's section to enforce its existing XYZ limits. Remove its entire
   `[workspace.left]` or `[workspace.right]` section to omit that limit.

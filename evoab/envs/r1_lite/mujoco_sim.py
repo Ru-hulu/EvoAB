@@ -120,7 +120,81 @@ class Arm(KinematicArm):
                    np.array([model.actuator(name).id for name in finger_joints(side)]))
 
 
+class PosePathCollision:
+    """Read-only contact check for the nominal waypoints of one path.
+
+    A contact counts when it penetrates, involves robot geometry and is not already
+    present at the measured start. Free bodies the robot already touches are treated
+    as carried and ignored for the whole path. The check uses its own ``MjData`` so
+    the episode state and step count stay unchanged.
+    """
+
+    PENETRATION_M = 1e-4
+    SIDES = ("left", "right")
+
+    def __init__(self, model: mujoco.MjModel, sites: dict[str, int], seed: np.ndarray):
+        self.model = model
+        self.sites = sites
+        self.data = mujoco.MjData(model)
+        self.free_bodies = {body for body in range(model.nbody) if self._is_free(body)}
+        self.robot_geoms = {geom for geom in range(model.ngeom)
+                            if (body := int(model.geom_bodyid[geom])) != 0 and body not in self.free_bodies}
+        self.side_geoms = {}
+        for geom in self.robot_geoms:
+            body = self._body_name(geom)
+            for side in self.SIDES:
+                if body.startswith(f"{side}_"):
+                    self.side_geoms[geom] = side
+                    break
+        self._load(seed)
+        contacts = [contact for contact in self.data.contact[:self.data.ncon]]
+        self.baseline = {frozenset((int(contact.geom1), int(contact.geom2))) for contact in contacts}
+        self.carried = {
+            body for contact in contacts
+            for body in (int(model.geom_bodyid[contact.geom1]), int(model.geom_bodyid[contact.geom2]))
+            if body in self.free_bodies
+            and (int(contact.geom1) in self.robot_geoms or int(contact.geom2) in self.robot_geoms)
+        }
+
+    def _is_free(self, body: int) -> bool:
+        start, count = int(self.model.body_jntadr[body]), int(self.model.body_jntnum[body])
+        return count > 0 and int(self.model.jnt_type[start]) == int(mujoco.mjtJoint.mjJNT_FREE)
+
+    def _body_name(self, geom: int) -> str:
+        body = int(self.model.geom_bodyid[geom])
+        return mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_BODY, body) or ""
+
+    def _load(self, seed: np.ndarray) -> None:
+        self.data.qpos[:] = seed
+        mujoco.mj_forward(self.model, self.data)
+
+    def __call__(self, seed: np.ndarray) -> str | None:
+        self._load(seed)
+        for contact in self.data.contact[:self.data.ncon]:
+            if float(contact.dist) >= -self.PENETRATION_M:
+                continue
+            geom1, geom2 = int(contact.geom1), int(contact.geom2)
+            if frozenset((geom1, geom2)) in self.baseline:
+                continue
+            if geom1 not in self.robot_geoms and geom2 not in self.robot_geoms:
+                continue
+            if (int(self.model.geom_bodyid[geom1]) in self.carried
+                    or int(self.model.geom_bodyid[geom2]) in self.carried):
+                continue
+            side = self.side_geoms.get(geom1) or self.side_geoms.get(geom2)
+            if side is not None:
+                return side
+            # A shared link (torso, base) collided; attribute it to the nearest end-effector.
+            return min(self.sites, key=lambda name: float(np.linalg.norm(
+                contact.pos - self.data.site_xpos[self.sites[name]])))
+        return None
+
+
 class R1Lite:
+    def checks_pose_path_collisions(self) -> bool:
+        """This backend evaluates contacts in addition to kinematics."""
+        return True
+
     def __init__(self, asset_dir: Path, episode_id: str, seed: int, max_steps: int):
         self.model = build_model(asset_dir, seed)
         self.data = mujoco.MjData(self.model)
@@ -192,7 +266,9 @@ class R1Lite:
                         raise RequestRejected(f"{side} joint target exceeds the model limits")
 
     def check_pose_path(self, request: PosePathCheckRequest) -> PosePathFailure | None:
-        return self.ik.check_path(request.waypoints, self.data.qpos.copy())
+        seed = self.data.qpos.copy()
+        collision = PosePathCollision(self.model, {side: arm.site for side, arm in self.arms.items()}, seed)
+        return self.ik.check_path(request.waypoints, seed, collision=collision)
 
     def step_pose(self, command: PoseCommand) -> StepReceipt:
         if self.ended:

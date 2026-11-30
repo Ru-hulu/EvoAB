@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -10,6 +11,9 @@ import mujoco
 import numpy as np
 
 from evoab.envs.protocol.contracts import Pose, PosePathFailure, RequestRejected
+
+#: Returns the arm whose links newly collide at one complete joint configuration, or None.
+CollisionCheck = Callable[[np.ndarray], str | None]
 
 
 @dataclass(frozen=True)
@@ -74,7 +78,8 @@ class PosePathIK:
                                          arm.limits[:, 0], arm.limits[:, 1])
         return None
 
-    def check_path(self, waypoints: list[dict[str, Pose]], seed: np.ndarray) -> PosePathFailure | None:
+    def check_path(self, waypoints: list[dict[str, Pose]], seed: np.ndarray, *,
+                   collision: CollisionCheck | None = None) -> PosePathFailure | None:
         for index, waypoint in enumerate(waypoints):
             if waypoint.keys() != self.arms.keys():
                 raise RequestRejected("Each pose waypoint must include both arms")
@@ -87,6 +92,8 @@ class PosePathIK:
                     return PosePathFailure(arm=side, waypoint_index=index, reason="joint_limits")
                 next_seed[arm.qpos] = joints
             seed = next_seed
+            if collision is not None and (side := collision(seed)) is not None:
+                return PosePathFailure(arm=side, waypoint_index=index, reason="collision")
         return None
 
 

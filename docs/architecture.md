@@ -105,7 +105,7 @@ checked against:
 
   | Module | Tools | Options |
   |---|---|---|
-  | `gripper` | `move`, `check_move_feasibility` where supported | Pose goals, grasp, release, hold, and kinematic checks |
+  | `gripper` | `move`, `check_move_feasibility` where supported | Pose goals, grasp, release, hold, and read-only kinematic/contact checks |
   | `scene` | `view_env_state`, `capture_scene`, `locate` | `segmentation` (SAM3) |
   | `skills` | `list_skills`, `read_skill`, optional `write_skill` | `write` |
   | `episode` | `finish` | |

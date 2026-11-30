@@ -137,12 +137,14 @@ class GripperTools(ToolProvider):
         if CHECK_MOVE_FEASIBILITY in self.names:
             specs.append(ToolSpec(
                 CHECK_MOVE_FEASIBILITY,
-                "Check IK and joint limits along the nominal arm waypoints of a move, starting at "
-                "the measured pose and assuming ideal tracking. Accepts the same arguments as move. "
-                "Returns kinematically_feasible and the checked state_version. On IK failure, "
-                "failure identifies the arm, zero-based waypoint index, and reason. If the step "
-                "budget ends before the target, the reason is step_budget_exhausted. "
-                "This check commands no motion and covers arm kinematics only.",
+                "Check IK, joint limits and, where the backend supports it, contacts along the "
+                "nominal arm waypoints of a move, starting at the measured pose and assuming ideal "
+                "tracking. Accepts the same arguments as move. Returns safe, collision_checked and "
+                "the checked state_version. On failure, failure identifies the arm, zero-based "
+                "waypoint index, and reason; a new penetrating contact reports collision. If the "
+                "step budget ends before the target, the reason is step_budget_exhausted. This "
+                "check commands no motion and evaluates waypoints, not the swept volume between "
+                "them.",
                 specs[0].input_schema, readonly=True,
             ))
         return bind_tools([spec for spec in specs if spec.name in self.names], provider_id=self.provider_id,
@@ -323,8 +325,10 @@ class GripperTools(ToolProvider):
         start = self.episode.env.measure_state()
         waypoints, reaches_goal = nominal_pose_path(self.episode.description.environment, start.state, request)
         result = self.episode.env.check_pose_path(PosePathCheckRequest(waypoints=waypoints, start=start))
+        safe = result.failure is None and reaches_goal
         evidence = {
-            "kinematically_feasible": result.failure is None and reaches_goal,
+            "safe": safe,
+            "collision_checked": result.collision_checked,
             "state_version": result.state_version,
             "solved_waypoints": result.solved_waypoints,
         }

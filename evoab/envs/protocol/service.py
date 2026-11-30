@@ -63,6 +63,10 @@ class EnvironmentService:
         self._check_pose_path: Callable[[PosePathCheckRequest], PosePathFailure | None] | None = (
             getattr(backend, "check_pose_path", None)
         )
+        # A backend that evaluates contacts reports it here; the reply carries the coverage to tools.
+        # Hosting wrappers proxy attributes through callables, so ask with a call.
+        checks_collisions = getattr(backend, "checks_pose_path_collisions", None)
+        self._collision_checked = bool(checks_collisions()) if checks_collisions is not None else False
         if (self._check_pose_path is not None and self._measure_state is not None
                 and POSE_PATH_IK not in self._info.capabilities):
             self._info.capabilities.append(POSE_PATH_IK)
@@ -167,6 +171,7 @@ class EnvironmentService:
                 state_version=state.state_version,
                 solved_waypoints=len(request.waypoints) if failure is None else failure.waypoint_index,
                 failure=failure,
+                collision_checked=self._collision_checked,
             )
 
     def outcome(self) -> dict:
