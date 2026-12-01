@@ -12,43 +12,67 @@ method as a **recipe** over them:
 
 | Axis | Choices | Examples |
 |---|---|---|
-| What the model sees | Multi-view RGB, proprioception, calibration; optional depth and perception | RUA RGB-only, SAM3 localization |
-| How it acts | Tool calls, code, or direct action chunks; end-effector targets with host-side IK, or joints | RUA (tools), PyRUA-Lean (code), Astranomy Direct (chunks) |
-| Policies | A VLA/WAM or other policy as one callable tool, or none | `agent_policy` |
-| Roles | One agent, or roles that delegate to each other | `planner_direct`, Agent team |
-| Experience | Skills or programs carried across episodes | `code_iterate` |
-| Context | Full history, sliding window, recent observations | per role |
+| What the model sees | Multi-view RGB, proprioception, calibration; optional depth and perception | `inputs.depth: false`, SAM3 segmentation |
+| How it acts | Any combination of tool calls, code and action chunks; end-effector targets with host-side IK, or joints | `act: [tools]`, `act: [code]` (Code as Policies), `act: [action]` (Astranomy Direct), `act: [tools, code, action]` |
+| Policies | A VLA/WAM or other policy as one callable tool, or none | `hybrid` capability (`actor_act`) |
+| Roles | One agent, or roles that delegate to each other | `delegate` capability |
+| Experience | Skills or programs carried across episodes | `loop.episodes.carry: [programs]` (RAX) |
+| Context | Full history, or a stateless window of frames | per role |
 
 If a paper does not fit, the missing component is added to EvoAB rather than
 special-cased in the method.
 
 Two rules hold everywhere:
 
-1. **An agent controls a body in exactly three ways**, the channels: `tools`
-   (it calls tools), `code` (its programs call the same tools), and `action`
-   (the model itself emits action chunks). There is no fourth way.
-2. **Everything else is a tool.** Motion primitives (`move`, `grasp`), perception
-   (`locate`) and **policies** are tools reached through the `tools` or `code`
-   channel; motion tools are not "direct control". A policy (a VLA, a world-action
+1. **An agent acts in exactly three ways, in any combination** (a role's `act`):
+   `tools` (it calls tools), `code` (its programs call the same tools through
+   `run_program`), and `action` (the model itself emits action chunks). Acting
+   only through `action` is the stateless Direct loop; next to `tools` or `code`,
+   the chunk is one more call in the agent's session. There is no fourth way.
+2. **Everything else is a tool.** Motion and gripper control (`move`), perception
+   (`locate`) and **policies** are tools reached through `tools` or `code`; motion
+   tools are not "direct control". A policy (a VLA, a world-action
    model, a scripted or learned controller) maps observations and an instruction
-   to actions behind one actor-service interface (`services/actor/`), and agents
+   to actions behind one actor-service interface (`servers/actor/`), and agents
    call it as a tool. Adding a policy to an environment means a binding and a
    checkpoint, never environment-specific tool code. Users can add their own tools
    the same way.
 
-New capabilities land in the CLI, recipes and SDK first; Studio follows later.
+How the agent works is configured only in the recipe (inputs, ways of acting, tools and
+their options, context, budgets, loop); the command line selects the run (task,
+services, model, outputs). New capabilities land in the CLI, recipes and SDK
+first; Studio follows later.
 
 ## Layers
 
-| Layer | Responsibility | Code (`evoab/`) |
-|---|---|---|
-| Entry | CLI, Studio, Python SDK; same operations everywhere | `cli.py`, `workbench/`, `ui/`, `__init__.py` (SDK exports) |
-| Method | Recipes, method library, compiler, graphs, experience | `composition/`, `methods/` |
-| Agent | The agent loop, model presets and wire conversion, prompts and context | `agents/`, `provider/`, `context/` |
-| Execution | Scheduling, resource exclusion, background jobs, code bridge | `execution/` |
-| Tools | Model-visible schemas, handlers and feedback | `tools/` |
-| Embodiment | Environment and robot adapters, services, deployment | `integrations/`, `services/` |
-| Support | Observations and perception, events, run records, telemetry | `observation/`, `events/`, `artifacts/`, `telemetry/` |
+The layers follow the System 2 / 1 / 0 split of agentic robotics: the agent
+(model plus harness) reasons, tools and policies are its skills, and the
+environment is the body.
+
+```
+evoab/
+├── cli.py config.py session.py __init__.py   entry: CLI, settings, one run, SDK exports
+├── recipe/      recipe schema, compiler, method library, graphs
+├── methods/     tools, code, action: one method.yaml + CARD.md each
+├── agent/       System 2: the built-in agent
+│   ├── loop.py      the model loop over a role's calls
+│   ├── act/         the three ways of acting: code/ (run_program, bridge), action/ (chunks, Direct loop)
+│   ├── context/     prompt assembly
+│   ├── models/      model presets and their client
+│   ├── memory/      skills and programs carried across episodes
+│   └── team/        roles and delegate_<role>
+├── tools/       System 1: model-visible tools (gripper, scene, skills, episode, hybrid policy, @tool)
+├── runtime/     scheduling, resource exclusion, background jobs, replanning
+├── envs/        Simulation benchmarks and shared episode integration
+│   ├── protocol/    the environment HTTP protocol (snapshots, receipts)
+│   ├── observation/ observation pipeline and ToolPackage proxy
+│   └── docker/      benchmark images (pull) and containers (start)
+├── embody/      physical robot adapters and vendor SDK bindings
+├── servers/     user-run services: actor (VLA/WAM), perception (SAM3), session verifier
+├── records/     artifacts, telemetry and events of a run
+├── apps/        console, Studio, replay and the runs/benchmarks commands (workbench/)
+└── resources/   prompts and skills the robot agent reads at run time
+```
 
 `session.py` assembles one run: it compiles the recipe, prepares the episode,
 builds each role's tools and prompt, runs the entry role and finalizes.
@@ -58,57 +82,76 @@ editing them changes method behavior.
 ## One run
 
 1. Configuration loads the method, applies `--set` overrides and compiles every
-   role against the integration's tool modules (`composition/compiler.py`).
+   role against the integration's tool modules (`recipe/compiler.py`).
    Errors stop the run here, before any service starts.
-2. The environment is started (`--deploy local`) or connected (`--env-url`), and
-   its description supplies arms, cameras, calibration, limits and instruction.
+2. The environment is started in its Docker container (`--deploy local`) or
+   connected (`--env-url`), and its description supplies arms, cameras,
+   calibration, limits and instruction.
 3. All roles share one executor; each role sees its own tools through a view.
    `delegate_<role>` tools run another role against the same episode.
-4. The entry role runs on its channel: an agent loop for `tools`, programs
-   through the code bridge for `code`, the Direct runner for `action`.
+4. The entry role runs: an agent session over its calls (tools, `run_program`
+   for `code`, the chunk tool for `action`), or, when it acts only through
+   `action`, the stateless Direct loop.
 5. The run drains outstanding work, finalizes the episode, records the official
    outcome (never shown to the agent) and writes the run directory.
 
 ## Components
 
-`evoab methods components --integration X` prints the catalog that recipes are
+`evoab methods components --benchmark X` prints the catalog that recipes are
 checked against:
 
-- **Channels**: `tools`, `code`, `action` ([guide](guide.md#methods-and-recipes)).
+- **Ways of acting** (`act`): `tools`, `code`, `action`, in any combination ([guide](guide.md#methods-and-recipes)).
 - **Capabilities** (tool modules published by integrations):
 
-  | Module | Tools |
-  |---|---|
-  | `gripper` | `move`, `grasp`, `release`, `hold` |
-  | `scene` | `view_env_state`, `capture_scene`, `locate` |
-  | `skills` | `list_skills`, `read_skill`, optional `write_skill` |
-  | `episode` | `finish` |
-  | `hybrid` | `actor_act`: run a policy (VLA/WAM) from the actor service, with optional reviewer |
-  | `delegate` | `delegate_<role>` (harness) |
-  | `observation` | observation sidecar profile (harness) |
+  | Module | Tools | Options |
+  |---|---|---|
+  | `gripper` | `move`, `check_move_feasibility` where supported | Pose goals, grasp, release, hold, and kinematic checks |
+  | `scene` | `view_env_state`, `capture_scene`, `locate` | `segmentation` (SAM3) |
+  | `skills` | `list_skills`, `read_skill`, optional `write_skill` | `write` |
+  | `episode` | `finish` | |
+  | `hybrid` | `actor_act`: run a policy (VLA/WAM or Direct) from the actor service | `binding`, `review` |
+  | `user_tools` | your `@tool` functions (every environment) | `file` |
+  | `delegate` | `delegate_<role>` (harness) | `roles` |
+  | `observation` | observation sidecar profile (harness) | |
 
-- **Action representations** (action channel): `abs_eef`, `delta_eef` (through
+- **Action representations** (`act: [... action]`): `abs_eef`, `delta_eef` (through
   the environment's IK), `joint_abs`.
-- **Context policies**: `identity`, `sliding_window`, `observation_window`;
-  stateless frame windows for action roles.
+- **Context**: agent sessions keep their transcript (the built-in agent
+  consolidates long histories); a role acting only through `action` sees a
+  stateless window of frames.
 - **Loops**: single episode, or an episode sequence that carries skills or programs.
 
-Perception: `locate` uses SAM3 when a SAM3 service is configured, and depth or
+Perception: `locate` uses SAM3 when the recipe enables `segmentation` (the run
+passes `--sam3-url`), and depth or
 calibrated multi-view triangulation for 3D. The Observation ToolPackage
-(`observation/toolpackage/`, `--obs-pipeline` or `evoab ob-proxy`) runs SAM3,
+(`envs/observation/toolpackage/`, `--obs-pipeline` or `evoab ob-proxy`) runs SAM3,
 FoundationPose and mask-IoU NMS as a proxy in front of the environment and adds
 annotated images and detections without changing image size; making it a recipe
 capability is tracked in [#12](https://github.com/Elvin-yk/EvoAB/issues/12).
 
 ## Episodes and the environment protocol
 
-Environments are HTTP services (`services/environment/`, protocol v4). The
+Environments are HTTP services (`envs/protocol/`, protocol v4). The
 environment owns native state, immutable snapshots, one primitive step at a time
 and execution receipts. Tools compose those steps into higher-level actions and
-check stopping conditions; there are no server-side `move` or `grasp` routes.
+check stopping conditions; the service exposes one primitive step per request.
 
 - **Snapshots** bind images, calibration and robot state; `locate` reads a
   snapshot, so it can run while the arm moves.
+- **Live state** is an optional adapter operation advertised as
+  `live_robot_state`. `GET /state` serializes the measurement with the episode's
+  execution lock. It leaves the snapshot store, action sequence and receipts intact.
+- **Pose path IK** is an optional adapter operation advertised as `pose_path_ik`.
+  The shared gripper tool generates nominal waypoints with the same interpolation,
+  profile and tolerances as stepwise `move`. `POST /pose-path-checks` binds those
+  waypoints to the measured start state and solves them under the execution
+  lock without advancing the environment or allocating an action receipt.
+  The service checks the start version, and the hardware adapter re-reads
+  the SDK to detect pose or joint drift between measurement and solving.
+- **Pose holds** use an explicit per-arm intent on the pose-step protocol.
+  The service resolves it from measured state, and the R1 Lite hardware
+  adapter resolves it from the same feedback used to check motion bounds
+  immediately before publishing the command.
 - **Receipts** settle every command. A lost acknowledgement is reconciled, never
   replayed. Model-request retries never authorize physical retries.
 - **Metadata** in the environment description adjusts shared tools without new
@@ -119,7 +162,46 @@ check stopping conditions; there are no server-side `move` or `grasp` routes.
   `finish` returns an acknowledgement; the official outcome is recorded for
   evaluation only.
 
+## Session verification
+
+The environment service owns the sampled-image index. Its `GET /samples?start=N`
+endpoint returns references to durable manifests and PNGs. The Session emits
+one `observation_sampled` event per camera group, including groups collected
+inside a multi-step command.
+
+The Session records the environment's original verdict as a `native_outcome`
+event when it receives the finish response. It drains outstanding work and
+artifact writes, records `run_summary` and `SessionClosed`, and flushes and
+closes `trajectory.jsonl`. A session with sufficient evidence records a
+pending verification ID in the summary and posts `request_id` and
+`trajectory_path` to `/verification/jobs` after the file is closed.
+The verifier reads the execution records up to the seal, appends
+`verification_completed`, and acknowledges after persisting it. The trajectory
+is the source of the result and native outcome for new runs. Studio, replay,
+and the Python SDK can still read archives that used separate JSON files.
+Repeated requests with the same ID acknowledge the existing verdict.
+The stub records the four output fields and labels its response with its backend.
+
+The model receives the task and acceptance criteria, when available, plus the
+native outcome fields `task_success`, `score`, and `stop_reason`. The worker
+selects up to 32 `ToolCall`, `ToolResult`, `ToolExecution`, and `ErrorEvent`
+records across the episode up to `SessionClosed`. This includes `finish`
+records as candidates. The worker sends the sampled camera PNGs from shared
+storage in batches with their event sequence, native step, and camera labels.
+Each subsequent request also receives cited observations from the preceding
+review. The worker writes the verdict after the last batch succeeds. It accepts
+a JSON verdict only when its event citations resolve to records presented to
+the model and its result agrees with `native_outcome.task_success`.
+Model and response errors leave the request pending for retry.
+The client uses a bounded wait and leaves trajectory append ownership with the worker
+after submission.
+
 ## Scheduling
+
+The trajectory records the first tool queue snapshot and each subsequent change
+to the active queues. Snapshot timestamps and event IDs are excluded from this
+comparison. Persisted events retain their original event IDs, so the trajectory
+may contain gaps in `event_seq`.
 
 Each tool declares a policy: return mode (`immediate` or `background`) and
 placement (`exclusive` on a resource, or `parallel`). Physical actions,
@@ -140,22 +222,23 @@ Tools report what an action did in `ToolOutput.action` (`executed` none/some/unk
 
 | To add | Do this |
 |---|---|
-| **A method** | A directory in `evoab/methods/` ([guide](guide.md#methods-and-recipes)). Never branch on a method id in code. |
+| **A method** | A recipe file; a directory in `evoab/methods/` only for a new way of acting's reference method. Paper reproductions are recipes over the three ways plus capabilities ([guide](guide.md#methods-and-recipes)). Never branch on a method id in code. |
+| **A tool for your own methods** | A `@tool` function in a file selected with `user_tools` ([guide](guide.md#methods-and-recipes)); no EvoAB code changes. |
 | **A capability** | A `ToolModule` (provider factory `create(session, selection)`, policies, selectable `tools`, typed `options`, label) whose schemas and handlers live in `tools/<family>/`; integrations that support it publish it in `tool_modules`. |
-| **A channel or action representation** | Representations in `direct/actions.py`; channels in `session.py`, and every agent must be able to drive it. |
-| **An environment** | An integration package with `get_integration_spec()`: native execution, observations and outcome in the adapter, an accurate description (arms, frames, units, limits, cameras, calibration), the tool modules it supports, a deployment recipe, and a section in [benchmarks](benchmarks.md). It must not define its own model tools. |
-| **A real robot** | As an environment, plus the device process that owns the hardware, physical limits, interruption and operator commands; follow ARX ONE as the reference. The shared IK contract is tracked in [#18](https://github.com/Elvin-yk/EvoAB/issues/18) and [#22](https://github.com/Elvin-yk/EvoAB/issues/22). |
-| **An action model** | An `ActorBackend` registered in `services/actor/registry.py`; environment-specific conversion stays in the integration's binding. |
-| **A model vendor or wire format** | A provider adapter in `provider/`; presets reach it through `evoab models`. |
-| **An agent runtime** | `agents/<name>/` registered in `agents/registry.py`, using the shared executor and events. Set `runs_programs = True` if it runs code-channel programs in its own terminal. |
+| **An action representation** | A `Representation` in `agent/act/action/actions.py`. There is no fourth way of acting. |
+| **An environment** | An integration package with `get_integration_spec()`: native execution, observations and outcome in the adapter, an accurate description (arms, frames, units, limits, cameras, calibration), the tool modules it supports, a deployment module with a `container.toml` naming a published simulator image pinned by digest (EvoAB supports only benchmarks that publish one; see `envs/docker/container.py`), optional `suites` on its spec when task IDs are `SUITE/TASK` (one `Suite(name, summary)` each; `evoab benchmarks tasks` groups the image's tasks by them), and a section in [benchmarks](benchmarks.md). Environments run only in containers. It must not define its own model tools. |
+| **An action model** | An `ActorBackend` registered in `servers/actor/registry.py`; environment-specific conversion stays in the integration's binding. |
+| **A model vendor** | Add a provider and preset with `evoab models` (or Studio, 设置 → 模型); no code changes. |
 
 ## Validation
 
 ```bash
 python scripts/validation/recipe_composition.py     # recipes, roles, experience, run_program
-python scripts/validation/tool_composition.py       # tool schemas, visibility, prompts per configuration
+python scripts/validation/tool_composition.py       # tool schemas, visibility, prompts, act combinations
+python scripts/validation/calvin_actor.py           # CALVIN Hybrid execution against fixture services
+python scripts/validation/libero_actor.py           # LIBERO policy observation and native action binding
 python scripts/validation/observation_toolpackage.py
-evoab methods validate METHOD --integration X
+evoab methods validate METHOD --benchmark X
 ```
 
 For a behavior-preserving change to shared tools or prompts, compare
@@ -166,7 +249,9 @@ validation separately.
 ## Packaging
 
 Two distributions share one version: `evoab` (CLI, SDK, Studio) and
-`evoab-runtime` (installed inside native and container runtimes). Build both with
+`evoab-runtime` (baked into a service image only with `evoab images pull --wheel`;
+otherwise images carry EvoAB's dependencies and every container mounts the host's
+`evoab` package read-only, see `envs/docker/container.py`). Build both with
 `python scripts/release/prepare.py --output-dir DIR` and check them with
 `scripts/validation/release_contents.py` and `scripts/validation/sdk_release.py`;
-`evoab setup --wheel` accepts only the matching runtime wheel.
+`evoab images pull --wheel` accepts only the matching runtime wheel.

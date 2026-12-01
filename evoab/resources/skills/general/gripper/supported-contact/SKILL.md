@@ -36,8 +36,8 @@ the observed response and leave room for any continued sliding. `max_steps`
 limits execution steps; reducing it is not a speed or force command.
 
 After each uncertain push, stop advancing into the object and, when support
-permits, disengage without dragging it. Use a short `hold` to advance physics
-and inspect its final observation for continued drift. If motion remains
+permits, disengage without dragging it. Call `move` with a short `steps` budget
+and no targets to advance physics, then inspect the final observation for drift. If motion remains
 uncertain, repeat bounded waiting and observation before another push;
 repeated reads of the same state do not establish settling. If the object is
 visibly tipping or approaching an edge, take a feasible protective action

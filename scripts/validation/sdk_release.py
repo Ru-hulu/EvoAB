@@ -18,7 +18,6 @@ def main():
     parser.add_argument('wheel', type=Path)
     parser.add_argument('directory', type=Path)
     parser.add_argument('--installer', choices=('pip', 'uv'), default='pip')
-    parser.add_argument('--antigravity', action='store_true', help='Also install and check the optional SDK')
     parser.add_argument('--wheelhouse', type=Path)
     parser.add_argument('--upgrade-from', help='Install this published main-package version before upgrading')
     parser.add_argument('--check-uninstall', action='store_true',
@@ -40,7 +39,7 @@ def main():
     source = ['--no-index', '--find-links', args.wheelhouse.resolve()] if args.wheelhouse else []
     if args.upgrade_from:
         command([*install, *source, f'evoab=={args.upgrade_from}'])
-    command([*install, *source, str(wheel) + ('[antigravity]' if args.antigravity else '')])
+    command([*install, *source, str(wheel)])
     command([python, '-I', '-c', '''import pathlib,sys,evoab
 for name in evoab.__all__:
     getattr(evoab, name)
@@ -53,140 +52,77 @@ print('Installed SDK:', evoab.__file__)
     command([executable, '--version'])
     command([executable, '--help'])
     command([python, '-m', 'evoab', '--version'])
-    for integration in ('robodojo', 'robolab', 'robotwin', 'libero', 'libero_plus',
-                        'libero_pro', 'rmbench', 'calvin', 'arx_one'):
-        command([python, '-m', 'evoab', 'run', '--integration', integration,
-                 '--model', 'validation-model', '--task', 'validation-task',
-                 '--env-url', 'http://127.0.0.1:18760',
-                 '--no-sam3', '--recipe', 'agentic', '--agent', 'codex',
-                 '--agent-python', python, '--validate-config'])
-    for backend, runtime_options in (
-        ('antigravity', []),
-        ('opencode', ['--opencode-version', 'offline-candidate']),
-        ('gemini_cli', ['--gemini-version', 'offline-candidate',
-                        '--gemini-bridge-manifest', 'offline-manifest.json']),
-    ):
-        command([python, '-m', 'evoab', 'run', '--integration', 'libero_pro',
-                 '--agent', backend, '--model', 'qwen-validation', '--recipe', 'agentic',
-                 '--env-url', 'http://127.0.0.1:18760', '--no-sam3',
-                 '--provider-url', 'https://provider.invalid/v1', *runtime_options, '--validate-config'])
-    if args.antigravity:
-        command([python, '-I', '-c', '''from importlib.metadata import distribution
-from pathlib import Path
-from google.antigravity import Agent, LocalAgentConfig
-from evoab.agents.antigravity.config import SDK_VERSION
-dist = distribution('google-antigravity')
-assert dist.version == SDK_VERSION
-assert Path(dist.locate_file('google/antigravity/bin/localharness')).is_file()
-assert callable(Agent) and callable(LocalAgentConfig)
-print('Optional Antigravity SDK:', dist.version)
-'''])
-    for integration, binding in (('robodojo', 'robodojo_pi05'),
-                                 ('robodojo', 'robodojo_x5_joint'),
-                                 ('robolab', 'robolab_droid_joint'),
-                                 ('dexjoco', 'dexjoco_tcp_hand')):
-        command([python, '-m', 'evoab', 'run', '--integration', integration,
-                 '--task', 'validation-task', '--model', 'validation-model',
-                 '--env-url', 'http://127.0.0.1:18760', '--no-sam3',
-                 '--recipe', 'agent_policy', '--agent', 'codex', '--action-model-binding', binding,
-                 '--action-model-url', 'http://127.0.0.1:18761',
-                 '--action-model-checkpoint-sha256', 'a' * 64, '--no-vla-review',
-                 '--agent-python', python, '--validate-config'])
-    command([python, '-m', 'evoab', 'run', '--integration', 'robodojo',
-             '--agent', 'codex', '--model', 'hy4', '--provider-profile', 'tencent.responses',
-             '--provider-url', 'https://tokenhub.tencentmaas.com/v1',
-             '--reasoning-effort', 'high', '--recipe', 'agentic',
-             '--env-url', 'http://127.0.0.1:18760',
-             '--no-sam3', '--agent-python', python, '--validate-config'])
+    command([python, '-m', 'evoab', 'images', '--help'])
+    # Offline method checks: the built-in agent needs no model or credential to validate a recipe.
+    for integration in ('libero', 'libero_pro', 'calvin'):
+        for method in ('tools', 'code', 'action'):
+            command([python, '-m', 'evoab', 'methods', 'validate', method, '--benchmark', integration])
     command([python, '-I', '-c', """from pathlib import Path
 from importlib.util import find_spec
 import evoab
-from evoab import Session, SessionConfig, SetupConfig, DeploymentConfig
-from evoab.context.prompt import get_prompt_builder
-from evoab.provider.registry import build_provider_adapter
-assert build_provider_adapter('tencent.responses', client_protocol='responses').profile_name == 'tencent.responses'
-from evoab.integrations.robodojo.action_binding import create_binding as x5_binding
-from evoab.integrations.robolab.action_binding import create_binding as droid_binding
+from evoab import Session, SessionConfig, ImageConfig, DeploymentConfig
+from evoab.agent.context.prompt import get_prompt_builder
+from evoab.envs.calvin.action_binding import create_binding as calvin_binding
 from evoab.tools.hybrid.provider import HybridTools
-from evoab.integrations.dexjoco.action_binding import create_binding as dexjoco_binding
-from evoab.services.actor.backends.openpi.config import resolve_config, recipe_settings
+from evoab.servers.actor.registry import backend_names
 import sys
-assert all(callable(factory) for factory in (x5_binding, droid_binding, dexjoco_binding))
-assert not any(name in sys.modules for name in ('isaacsim', 'mujoco', 'torch', 'scipy'))
+assert callable(calvin_binding)
+assert set(backend_names()) == {'starvla_calvin', 'starvla_libero'}
+assert not any(name in sys.modules for name in ('mujoco', 'torch', 'scipy'))
 root = Path(evoab.__file__).parent
-assert callable(get_prompt_builder('robodojo'))
-for resource in ('ui/web/static/index.html', 'ui/web/static/app.js',
-                 'agents/opencode/bridge.js', 'agents/gemini_cli/robotBridge.ts',
-                 'integrations/robodojo/deployment.toml',
-                 'integrations/dexjoco/deployment.toml', 'integrations/dexjoco/SOURCE.md',
-                 'resources/prompts/dexjoco/hybrid.md', 'resources/skills/dexjoco/index.md',
-                 'services/actor/recipes/robodojo_pi05.toml',
-                 'services/actor/recipes/dexjoco_pick_bucket.toml'):
+assert callable(get_prompt_builder('libero'))
+for resource in ('apps/web/static/index.html', 'apps/web/static/app.js',
+                 'envs/libero/container.toml', 'envs/calvin/container.toml', 'envs/libero_pro/container.toml'):
     assert (root / resource).is_file(), resource
-session = Session(SessionConfig(integration='libero_pro',
-    env_url='http://127.0.0.1:18760', no_sam3=True))
+session = Session(SessionConfig(benchmark='libero_pro',
+    env_url='http://127.0.0.1:18760'))
 session.close()  # Validate configuration only; do not connect or finalize an episode.
-for profile, widths in (("robodojo_pi05", (14,14,50)), ("dexjoco_pick_bucket", (23,22,30))):
-    config = resolve_config(dict(profile=profile, native_root="/unused/source",
-        checkpoint="/unused/checkpoint", checkpoint_sha256="a" * 64))
-    assert (len(config.profile.observation_fields), len(config.profile.action_fields),
-            config.profile.action_horizon) == widths
-    assert recipe_settings(profile)["actor"]["model"] == "pi05"
-    SetupConfig(service="actor", profile=profile).resolve()
-from evoab.services.environment.device_contracts import CoordinatedDeviceStep, DeviceRequest
-step = CoordinatedDeviceStep(device="robot", joints={"hand": {"finger": .1}})
-assert DeviceRequest.model_validate_json(DeviceRequest(command=step,
-    expected_state_version=0).model_dump_json()).command == step
-SetupConfig(integration="dexjoco").resolve()
-DeploymentConfig(integration="dexjoco", task="pick_bucket", depth=False).resolve()
-assert not any(name in sys.modules for name in ("mujoco", "jax", "openpi", "torch", "scipy"))
-resolved = SessionConfig(integration='libero_pro', env_url='http://127.0.0.1:18760',
-                         no_sam3=True, recipe='agentic').resolve()
-assert resolved.recipe_id == 'agentic' and resolved.channel == 'tools'
+ImageConfig(benchmark="calvin").resolve()
+DeploymentConfig(benchmark="libero", task="libero_spatial/0", depth=False).resolve()
+try:
+    ImageConfig(service="sam3")
+except ValueError:
+    pass  # policy and SAM3 services are run by users and reached by URL
+else:
+    raise AssertionError('A model-service setup was accepted')
+assert not any(name in sys.modules for name in ("mujoco", "jax", "torch", "scipy"))
+resolved = SessionConfig(benchmark='libero_pro', env_url='http://127.0.0.1:18760', recipe='tools').resolve()
+assert resolved.recipe_id == 'tools' and resolved.act == ('tools',)
+mixed = SessionConfig(benchmark='libero_pro', env_url='http://127.0.0.1:18760', recipe='tools',
+                      recipe_overrides={'roles.main.act': ['tools', 'code', 'action']}).resolve()
+assert mixed.act == ('tools', 'code', 'action') and mixed.direct_config.representation == 'abs_eef'
 assert resolved.tool_modules == ('skills', 'scene', 'gripper', 'episode')
-clean = SessionConfig(integration='libero_pro', env_url='http://127.0.0.1:18760',
-                      no_sam3=True, recipe='clean').resolve()
-assert clean.selected_tools == ('move', 'hold', 'capture_scene', 'finish')
-dex = SessionConfig(integration='dexjoco', env_url='http://127.0.0.1:18788',
-    action_model_url='http://127.0.0.1:18769', no_sam3=True,
-    integration_options={'action_model_checkpoint_sha256': 'a' * 64,
-                         'vla_review': False}).resolve()
-assert dex.tool_modules == ('skills', 'scene', 'hybrid', 'episode')
-try:
-    SessionConfig(integration='libero_pro', env_url='http://127.0.0.1:18760',
-                  no_sam3=True, recipe='agent_policy').resolve()
-except ValueError as error:
-    assert "no capability 'hybrid'" in str(error)
-else:
-    raise AssertionError('A method needing an unavailable capability was accepted')
-assert {'agentic', 'clean', 'direct_policy', 'code_as_policy', 'planner_direct'} <= {
-    m.id for m in __import__('evoab.composition.methods', fromlist=['x']).list_methods()}
-for resource in ('methods/agentic/method.yaml', 'methods/planner_direct/CARD.md'):
+clean = SessionConfig(benchmark='libero_pro', env_url='http://127.0.0.1:18760', recipe='tools', recipe_overrides={
+    'roles.main.style': 'compact', 'execution.return_mode': 'immediate', 'roles.main.capabilities': [
+        {'id': 'gripper', 'tools': ['move']}, {'id': 'scene', 'tools': ['capture_scene']}, 'episode']}).resolve()
+assert clean.selected_tools == ('move', 'capture_scene', 'finish')
+hybrid = SessionConfig(benchmark='calvin', env_url='http://127.0.0.1:18760',
+    recipe='tools', action_model_url='http://127.0.0.1:18769',
+    benchmark_options={'action_model_checkpoint_sha256': 'a' * 64},
+    recipe_overrides={'roles.main.capabilities': ['skills', 'scene', 'gripper',
+                                                  {'id': 'hybrid', 'options': {'review': False}}, 'episode']}).resolve()
+assert hybrid.tool_modules == ('skills', 'scene', 'gripper', 'hybrid', 'episode')
+pro_policy = SessionConfig(benchmark='libero_pro', env_url='http://127.0.0.1:18782',
+    recipe='tools', action_model_url='http://127.0.0.1:18769',
+    benchmark_options={'action_model_checkpoint_sha256': 'a' * 64},
+    recipe_overrides={'roles.main.capabilities': [
+        'scene', {'id': 'hybrid', 'options': {'review': False}}, 'episode']}).resolve()
+assert pro_policy.tool_modules == ('scene', 'hybrid', 'episode')
+assert 'actor_act' in pro_policy.selected_tools and 'move' not in pro_policy.selected_tools
+assert {'tools', 'code', 'action'} == {
+    m.id for m in __import__('evoab.recipe.methods', fromlist=['x']).list_methods()}
+for resource in ('methods/tools/method.yaml', 'methods/action/CARD.md', 'resources/prompts/runtime/tools_and_code.md'):
     assert (root / resource).is_file(), resource
-SetupConfig(integration='robodojo')
-DeploymentConfig(integration='robodojo', task='stack_bowls')
-rgb = DeploymentConfig(integration='robodojo', task='stack_bowls',
-                       depth=False, camera_calibration=False).resolve()
-assert rgb.depth is False and rgb.camera_calibration is False
-try:
-    DeploymentConfig(integration='robodojo', task='stack_bowls',
-                     camera_calibration=False).resolve()
-except ValueError as error:
-    assert 'requires --no-depth' in str(error)
-else:
-    raise AssertionError('Uncalibrated depth configuration accepted')
-from evoab.integrations.robodojo.prompt import load_task_requirements
-assert load_task_requirements('make_kong') == ''
-assert '2 cm' not in load_task_requirements('arrange_largest_number_random')
-assert 'object itself more than 10 cm' in load_task_requirements('general_pickup')
+for name in ('robodojo', 'robotwin', 'libero_plus', 'metaworld'):
+    assert find_spec(f'evoab.envs.{name}') is None, name
 for name in ('robodojo_internal', 'efe', 'franka_robotiq', 'franka_sharpa', '_franka', 'dexterous_hand'):
-    assert find_spec(f'evoab.integrations.{name}') is None, name
+    assert find_spec(f'evoab.envs.{name}') is None, name
     assert not (root / 'integrations' / name).exists(), name
 for name in ('gripper', 'robodojo_internal', 'efe', 'franka_robotiq', 'franka_sharpa'):
     try:
-        Session(SessionConfig(integration=name, env_url='http://127.0.0.1:18760', no_sam3=True))
+        Session(SessionConfig(benchmark=name, env_url='http://127.0.0.1:18760'))
     except ValueError as error:
-        assert 'not available' in str(error)
+        assert 'Unknown benchmark' in str(error)
     else:
         raise AssertionError(f'Unavailable integration accepted: {name}')
 assert find_spec('evoab.tools.dexterous_hand') is None

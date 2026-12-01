@@ -29,9 +29,6 @@ dependencies = [
     "httpx>=0.28,<1",
     "fastapi>=0.115,<1",
     "uvicorn>=0.29,<1",
-    "openai-codex==0.147.0",
-    "claude-agent-sdk==0.2.165",
-    "textual>=0.70.0",
 ]
 
 [project.urls]
@@ -39,26 +36,10 @@ Documentation = "https://github.com/Elvin-yk/EvoAB/tree/main/docs"
 Homepage = "https://github.com/Elvin-yk/EvoAB"
 
 [project.optional-dependencies]
-antigravity = ["google-antigravity==0.1.23"]
-# Built-in agent runtime: model providers, presets and usage accounting (--agent native).
+# The built-in agent: model providers, presets and usage accounting.
 agent = ["nanobot-ai==0.4.1", "scipy>=1.10"]
 benchmarks = ["scipy>=1.10", "PyYAML>=6,<7"]
-xpolicylab = ["websockets>=14,<18", "msgpack>=1,<2", "msgpack-numpy==0.4.8"]
-# Compatibility extras: the base package already includes these features.
-tui = []
-codex = []
-claude = []
 dev = ["build>=1", "twine>=6", "tomli-w>=1"]
-# OpenCV 5 removed calibrateHandEye, which the ARX ONE hand-eye solvers use.
-arx_one = ["scipy>=1.10", "opencv-python-headless>=4.8,<5", "pyyaml>=6"]
-piper_x = ["scipy>=1.10", "opencv-python-headless>=4.8,<5", "python-fcl>=0.7,<0.8", "pyrealsense2>=2.55,<3; sys_platform == 'linux'"]
-robolab = ["scipy>=1.10", "trimesh>=4,<5", "python-fcl>=0.7,<0.8"]
-robodojo = [
-    "trimesh>=4,<5",
-    "imageio>=2.0",
-    "scipy>=1.10",
-    "imageio-ffmpeg>=0.4",
-]
 
 [project.scripts]
 evoab = "evoab.cli:main"
@@ -76,43 +57,16 @@ include = ["evoab*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-"evoab.agents.opencode" = ["bridge.js"]
-"evoab.agents.gemini_cli" = ["robotBridge.ts"]
-"evoab.ui.web" = ["static/*.html", "static/*.js", "static/*.css"]
-"evoab.ui.studio" = ["static/*.html", "static/*.js", "static/*.css", "static/model-assets/*", "static/*.txt"]
+"evoab.apps.web" = ["static/*.html", "static/*.js", "static/*.css"]
+"evoab.apps.studio" = ["static/*.html", "static/*.js", "static/*.css", "static/model-assets/*", "static/*.txt"]
 "evoab" = ["py.typed"]
 "evoab.methods" = ["*/method.yaml", "*/CARD.md", "*/prompts/*.md"]
-"evoab.resources" = ["prompts/**/*.md", "prompts/robodojo/task_requirements.json", "prompts/robodojo/instruction_supplements.json", "skills/**/*.md"]
-"evoab.integrations.robolab" = ["SOURCE.md"]
-"evoab.integrations.piper_x" = ["templates/*.json", "SOURCE.md", "README.md"]
-"evoab.integrations.libero" = ["deployment.toml", "container.toml"]
-"evoab.integrations.libero_plus" = ["deployment.toml", "container.toml", "Dockerfile"]
-"evoab.integrations.libero_pro" = ["deployment.toml", "container.toml", "previews/sources.json", "previews/NOTICE", "previews/LICENSE"]
-"evoab.integrations.metaworld" = ["deployment.toml"]
-"evoab.integrations.calvin" = ["deployment.toml", "container.toml"]
-"evoab.integrations.robotwin" = ["deployment.toml", "container.toml", "Dockerfile"]
-"evoab.integrations.dexjoco" = ["deployment.toml", "SOURCE.md"]
-"evoab.integrations.behavior" = ["deployment.toml", "SOURCE.md"]
-"evoab.integrations.isaaclab_arena" = ["deployment.toml", "SOURCE.md"]
-"evoab.integrations.navila" = ["deployment.toml", "SOURCE.md"]
-"evoab.integrations.robodojo" = ["deployment.toml", "container.toml", "SOURCE.md", "UPSTREAM_LICENSE", "environment/*.urdf"]
+"evoab.resources" = ["prompts/**/*.md", "skills/**/*.md"]
+"evoab.envs.libero" = ["deployment.toml", "container.toml"]
+"evoab.envs.libero_pro" = ["deployment.toml", "container.toml", "previews/sources.json", "previews/NOTICE", "previews/LICENSE"]
+"evoab.envs.calvin" = ["deployment.toml", "container.toml"]
 
-# Native sources, ROS packages, models and templates travel with the integration. Local
-# third-party copies and measured calibration are ignored by Git and excluded below as well.
-"evoab.integrations.arx_one" = [
-    "**/*.md", "**/*.json", "**/*.sh", "**/*.txt", "**/*.urdf", "**/*.toml", "**/*.yaml",
-    "**/*.cpp", "**/*.hpp", "**/*.h", "**/*.msg", "**/*.srv", "**/package.xml", "**/SHA256SUMS",
-    "**/LICENSE", "**/NOTICE",
-]
-"evoab.services.actor" = ["recipes/*.toml"]
-"evoab.services.perception" = ["recipes/*.toml"]
-
-[tool.setuptools.exclude-package-data]
-"evoab.integrations.arx_one" = [
-    "deploy/configs/calibration/*/**", "body/drivers/*/sdk/**", "body/drivers/can/**",
-    "body/drivers/third_party/**", "body/drivers/arx_x5/models/arx_x5_2025/meshes/**",
-]
 
 # Native services run in separate environments without planner/UI dependencies.
 [tool.evoab.runtime]
-exclude-dependencies = ["openai-codex", "claude-agent-sdk", "textual"]
+exclude-dependencies = []

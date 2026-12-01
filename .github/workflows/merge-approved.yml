@@ -1,0 +1,71 @@
+name: Merge approved PRs
+on:
+  workflow_run:
+    workflows: [Package checks and manual release]
+    types: [completed]
+  schedule:
+    - cron: '2-57/5 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: merge-approved-main
+  cancel-in-progress: false
+
+jobs:
+  ready:
+    if: github.repository == 'Elvin-yk/EvoAB' && github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || (github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success'))
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      numbers: ${{ steps.scan.outputs.numbers }}
+    steps:
+      - id: scan
+        name: Find approved pull requests targeting main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          numbers=$(gh api --paginate 'repos/Elvin-yk/EvoAB/pulls?state=open&base=main&per_page=100' \
+            --jq '.[] | select(.draft == false and all(.labels[]; .name != "do-not-merge")) | .number' |
+            while read -r n; do
+              gh pr view "$n" -R "$GITHUB_REPOSITORY" --json number,reviewDecision,mergeable \
+                --jq 'select(.reviewDecision == "APPROVED" and .mergeable == "MERGEABLE") | .number'
+            done | jq -sc '.')
+          echo "numbers=$numbers" >> "$GITHUB_OUTPUT"
+
+  merge:
+    needs: ready
+    if: needs.ready.outputs.numbers != '[]'
+    runs-on: ubuntu-latest
+    environment: evoab-auto-merge
+    steps:
+      - name: Get an installation token for this repository
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.MERGE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.MERGE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: read
+
+      - name: Merge reviewed commits subject to GitHub branch protection
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          CANDIDATES: ${{ needs.ready.outputs.numbers }}
+        run: |
+          set -euo pipefail
+          while read -r n; do
+            sha=$(gh pr view "$n" -R "$GITHUB_REPOSITORY" \
+              --json state,baseRefName,isDraft,labels,reviewDecision,mergeStateStatus,headRefOid \
+              --jq 'select(.state == "OPEN" and .baseRefName == "main" and .isDraft == false
+                and all(.labels[]; .name != "do-not-merge")
+                and .reviewDecision == "APPROVED" and .mergeStateStatus == "CLEAN") | .headRefOid')
+            if [[ -z "$sha" ]]; then
+              continue
+            fi
+            gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$n/merge" -f sha="$sha" -f merge_method=merge \
+              --jq '{merged, sha, message}'
+          done < <(jq -r '.[]' <<< "$CANDIDATES")

@@ -5,7 +5,7 @@ Run from a checkout with:
 
 Exercises config validation, hybrid prompt resolution, SAM3 + FoundationPose
 processors, non-destructive rendering, full Environment Protocol v4 HTTP proxy
-forwarding (including RemoteArtifactMirror and Q0-Preview's x5_observation),
+forwarding (including RemoteArtifactMirror),
 runtime /ob/targets override, and offline CLI/SessionConfig validation.
 """
 from __future__ import annotations
@@ -28,11 +28,9 @@ from fastapi import APIRouter
 from PIL import Image
 
 from evoab import SessionConfig
-from evoab.artifacts.mirror import RemoteArtifactMirror
-from evoab.artifacts.store import ArtifactStore
-from evoab.integrations.robodojo.actor_profiles import X5_CAMERAS
-from evoab.integrations.robodojo.x5_observation import x5_observation
-from evoab.observation.toolpackage import (
+from evoab.records.artifacts.mirror import RemoteArtifactMirror
+from evoab.records.artifacts.store import ArtifactStore
+from evoab.envs.observation.toolpackage import (
     AutoPromptConfig,
     DetectionAnnotation,
     FrameInput,
@@ -45,14 +43,14 @@ from evoab.observation.toolpackage import (
     TargetSpec,
     load_pipeline_config,
 )
-from evoab.observation.toolpackage.pipeline import ObservationPipeline, annotation_iou, deduplicate_annotations
-from evoab.observation.toolpackage.plugins import create_processor
-from evoab.observation.toolpackage.plugins.foundationpose import FoundationPoseProcessor
-from evoab.observation.toolpackage.plugins.sam3 import Sam3Processor
-from evoab.observation.toolpackage.prompts import extract_prompts_by_rule, resolve_targets
-from evoab.observation.toolpackage.renderer import render_annotations
-from evoab.services.environment.client import EnvironmentClient
-from evoab.services.environment.contracts import (
+from evoab.envs.observation.toolpackage.pipeline import ObservationPipeline, annotation_iou, deduplicate_annotations
+from evoab.envs.observation.toolpackage.plugins import create_processor
+from evoab.envs.observation.toolpackage.plugins.foundationpose import FoundationPoseProcessor
+from evoab.envs.observation.toolpackage.plugins.sam3 import Sam3Processor
+from evoab.envs.observation.toolpackage.prompts import extract_prompts_by_rule, resolve_targets
+from evoab.envs.observation.toolpackage.renderer import render_annotations
+from evoab.envs.protocol.client import EnvironmentClient
+from evoab.envs.protocol.contracts import (
     ArmDescription,
     ArmState,
     CameraDescription,
@@ -67,11 +65,11 @@ from evoab.services.environment.contracts import (
     StepReceipt,
     StepRequest,
 )
-from evoab.services.environment.routes import build_router
-from evoab.services.environment.service import EnvironmentService
-from evoab.services.environment.snapshots import CameraFrame, CapturedObservation
-from evoab.services.hosting import HttpServer, create_app
-from evoab.services.perception.backend import SegmentationResult
+from evoab.envs.protocol.routes import build_router
+from evoab.envs.protocol.service import EnvironmentService
+from evoab.envs.protocol.snapshots import CameraFrame, CapturedObservation
+from evoab.servers.hosting import HttpServer, create_app
+from evoab.servers.perception.backend import SegmentationResult
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -95,6 +93,9 @@ def _make_camera_frame(height: int = 64, width: int = 80) -> CameraFrame:
     extrinsic = np.eye(4, dtype=np.float64)
     extrinsic[:3, 3] = [0.2, 0.0, 0.9]
     return CameraFrame(rgb=rgb, depth_m=depth, intrinsic_K=intrinsic, T_world_from_optical=extrinsic)
+
+#: Fixture cameras of a three-view environment.
+X5_CAMERAS = ("head", "left_wrist", "right_wrist")
 
 
 class _DummyCustomProcessor:
@@ -288,7 +289,7 @@ class ObservationToolPackageTests(unittest.TestCase):
         self.assertEqual(exact[0].source, "task_config:stack_bowls")
 
         suite_match = resolve_targets(
-            task="robodojo/stack_bowls",
+            task="libero/stack_bowls",
             instruction="Stack the bowls neatly",
             targets_config=targets_cfg,
             auto_prompt=AutoPromptConfig(),
@@ -328,7 +329,7 @@ class ObservationToolPackageTests(unittest.TestCase):
             vlm_api_key_env="TEST_OB_VLM_KEY",
         )
         with patch.dict(os.environ, {"TEST_OB_VLM_KEY": "secret-token"}):
-            with patch("evoab.observation.toolpackage.prompts.httpx.post", return_value=fake_response):
+            with patch("evoab.envs.observation.toolpackage.prompts.httpx.post", return_value=fake_response):
                 vlm_targets = resolve_targets(
                     task="custom",
                     instruction="Stack the bowl on the cup",
@@ -339,7 +340,7 @@ class ObservationToolPackageTests(unittest.TestCase):
             self.assertEqual(vlm_targets[0].source, "auto_vlm")
 
             # Fallback to rule extractor when VLM fails in hybrid mode
-            with patch("evoab.observation.toolpackage.prompts.httpx.post", side_effect=RuntimeError("boom")):
+            with patch("evoab.envs.observation.toolpackage.prompts.httpx.post", side_effect=RuntimeError("boom")):
                 fallback_targets = resolve_targets(
                     task="custom",
                     instruction="Place the green apple into the yellow basket",
@@ -489,7 +490,7 @@ class ObservationToolPackageTests(unittest.TestCase):
         info = EpisodeInfo(
             episode_id=episode_id,
             task="stack_bowls",
-            integration="robodojo",
+            integration="libero",
             environment=backend.description,
             metadata={"instruction": instruction},
         )
@@ -544,12 +545,6 @@ class ObservationToolPackageTests(unittest.TestCase):
                             mirrored_rgb = mirror.mirror_ref(enh_ref)
                             enh_bytes = local_store.read_bytes(mirrored_rgb["artifact_id"])
                             self.assertEqual(hashlib.sha256(enh_bytes).hexdigest(), enh_ref["sha256"])
-
-                        # 3. Q0-Preview's exact x5_observation consumer works transparently!
-                        x5_obs = x5_observation(snap, client.artifact_bytes)
-                        self.assertEqual(x5_obs["instruction"], instruction)
-                        for cam in X5_CAMERAS:
-                            self.assertEqual(x5_obs["vision"][f"cam_{cam}"]["color"].shape, (64, 80, 3))
 
                         # 4. Caching: re-reading same snapshot_id or /records does not re-run processor
                         calls_after_first = processor.calls
@@ -619,34 +614,26 @@ class ObservationToolPackageTests(unittest.TestCase):
     def test_cli_and_session_config_offline_validation(self):
         pipeline_path = REPO_ROOT / "examples/observation/auto_sam3.yaml"
         cfg = SessionConfig(
-            integration="robodojo",
+            benchmark="libero",
             env_url="http://127.0.0.1:18760",
-            no_sam3=True,
             obs_pipeline=pipeline_path,
-            integration_options={"task": "stack_bowls"},
+            benchmark_options={"task": "stack_bowls"},
         )
         resolved = cfg.resolve()
         self.assertEqual(resolved.obs_pipeline, str(pipeline_path.resolve()))
 
         env = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
-        run_check = subprocess.run(
-            [
-                sys.executable, "-m", "evoab.cli", "run",
-                "--integration", "robodojo",
-                "--recipe", "q0_preview_upstream",
-                "--task", "stack_bowls",
-                "--env-url", "http://127.0.0.1:18760",
-                "--no-sam3",
-                "--obs-pipeline", str(pipeline_path),
-                "--validate-config",
-            ],
-            capture_output=True,
-            text=True,
-            env=env,
-            check=False,
-        )
-        self.assertEqual(run_check.returncode, 0, msg=run_check.stderr)
-        self.assertIn("Configuration valid", run_check.stdout)
+        from unittest import mock
+        from evoab.cli import build_parser
+        from evoab.config import resolve_settings
+        from evoab.envs import load_integration
+        spec = load_integration("libero").get_integration_spec()
+        argv = ["run", "--benchmark", "libero", "--recipe", "tools", "--model", "fixture",
+                "--task", "stack_bowls", "--env-url", "http://127.0.0.1:18760",
+                "--obs-pipeline", str(pipeline_path)]
+        with mock.patch("evoab.agent.models.catalog.presets", return_value=[{"name": "fixture"}]):
+            checked = resolve_settings(build_parser(spec).parse_args(argv), spec)
+        self.assertEqual(checked.obs_pipeline, str(pipeline_path.resolve()))
 
         proxy_check = subprocess.run(
             [

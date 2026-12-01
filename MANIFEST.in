@@ -1,23 +1,13 @@
 include README.md CHANGELOG.md AGENTS.md CLAUDE.md pyrightconfig.json
-include rua/.gitignore rua/README.md
 recursive-include docs *.md
 recursive-include .github/workflows *.yml
 recursive-include assets *.md *.png *.html *.pdf *.sh *.txt
 recursive-include scripts *.sh *.py *.json *.md *.txt *.toml *.ts
 recursive-exclude * __pycache__ *.py[cod]
-prune evoab/integrations/robodojo/resources
 recursive-include examples *.sh *.py *.json *.toml *.md *.yaml *.yml
 prune archive
 prune tests
 
 
-recursive-include evoab/integrations *.toml
-recursive-include evoab/integrations/piper_x *.md *.json
-recursive-include evoab/integrations/arx_one *.md *.json *.sh *.txt *.urdf *.toml *.yaml *.cpp *.hpp *.h *.msg *.srv package.xml SHA256SUMS LICENSE NOTICE
-prune evoab/integrations/arx_one/deploy/configs/calibration
-prune evoab/integrations/arx_one/body/drivers/arx_x5/sdk
-prune evoab/integrations/arx_one/body/drivers/realsense/sdk
-prune evoab/integrations/arx_one/body/drivers/can
-prune evoab/integrations/arx_one/body/drivers/third_party
-prune evoab/integrations/arx_one/body/drivers/arx_x5/models/arx_x5_2025/meshes
-recursive-include evoab/services *.toml
+recursive-include evoab/envs *.toml
+recursive-include evoab/servers *.toml

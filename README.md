@@ -1,107 +1,142 @@
-<h1 align="center">EvoAB</h1>
+<div align="center">
 
-<p align="center"><b>Evolving Agents with Bodies</b> — an open platform for robot-use agents</p>
+<h1>EvoAB</h1>
 
-**Any LLM-agent robotics method becomes a short recipe that runs with any model,
-on any simulator or real robot, and composes freely with other methods.**
+<b>Evolving Agents with Bodies</b><br>
+An open framework for building, reproducing and composing robot-use agents
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![Python 3.11](https://img.shields.io/badge/python-3.11-blue)](pyproject.toml)
+[![Status: pre-alpha](https://img.shields.io/badge/status-pre--alpha-orange)](https://github.com/Elvin-yk/EvoAB/issues/34)
+[![Docs](https://img.shields.io/badge/docs-guide-green)](docs/guide.md)
+[![Task board](https://img.shields.io/badge/tasks-open%20board-purple)](https://github.com/Elvin-yk/EvoAB/issues/11)
+
+</div>
+
+**EvoAB turns any LLM-agent robotics method into a short YAML recipe** that runs
+on any model, in any supported simulator, and composes freely
+with other methods. What [StarVLA](https://github.com/starVLA/starVLA) is for
+VLAs, EvoAB aims to be for robot agents.
 
 Robot-use agents keep a frozen general-purpose model and differ in the harness
-around it: what the model sees, whether it acts through tool calls, code or
-direct action chunks, whether a VLA or world-action model is one of its tools,
-and whether experience is kept across episodes. EvoAB turns those choices into
-composable building blocks, so methods can be reproduced, compared and combined
-under the same environments and evaluation.
+around it. EvoAB makes that harness out of shared parts:
 
-> **Status: pre-alpha.** Interfaces change. Planned work is on the
-> [task board](https://github.com/Elvin-yk/EvoAB/issues/11) and the
-> [method roadmap](https://github.com/Elvin-yk/EvoAB/issues/34).
+- **Three ways to act, in any combination.** An agent calls tools, writes
+  programs that call the same tools, or emits action chunks directly; a recipe
+  enables any mix of the three (`act: [tools, code, action]`).
+- **Everything else is a tool.** Motion, perception, a VLA or world-action
+  policy, and your own Python functions (`@tool`) plug in the same way.
+- **The recipe is the method.** How it acts, inputs, roles, tools, budgets and
+  experience across episodes live in one file; the command line only picks the run.
+- **Same environments for everyone.** Benchmarks run in their published Docker
+  images with native scoring; EvoAB's code is mounted, never baked in, and the
+  agent never sees the verdict.
+
+```mermaid
+flowchart LR
+    R["recipe<br/>act: tools · code · action"] --> A["Built-in agent<br/>+ model preset"]
+    A -- "tool calls" --> T["Tools<br/>motion · perception · policy · @tool"]
+    A -- "programs" --> T
+    A -- "action chunks" --> E
+    T --> E["Environment<br/>Docker simulator"]
+```
+
+## News
+
+- **2026/11** Tools, code and action combine freely in one agent session; the method library is the three of them.
+- **2026/11** One agent: every method runs on the built-in agent over your model presets.
+- **2026/11** Your own tools: decorate a Python function with `@tool` and select it in a recipe.
+- **2026/11** Benchmarks run in published images only (LIBERO, LIBERO-PRO, CALVIN); code changes never rebuild an image.
 
 ## Quickstart
 
-Linux with Python 3.11. MetaWorld needs no GPU and no Docker.
+Linux, [uv](https://docs.astral.sh/uv/), Docker and an NVIDIA GPU with the NVIDIA Container Toolkit.
 
 ```bash
 git clone https://github.com/Elvin-yk/EvoAB.git && cd EvoAB
-python3.11 -m venv .venv && source .venv/bin/activate
-pip install -e '.[agent]'
+uv venv -p 3.11 && source .venv/bin/activate          # uv fetches Python 3.11 if missing
+uv pip install -e '.[agent]'
 
-# One OpenAI-compatible provider and one model preset (the key is read from the environment).
-export MY_API_KEY=...
+export MY_API_KEY=...                                  # any OpenAI-compatible endpoint
 evoab models add-provider "My API" --base-url https://host/v1 --key-env MY_API_KEY
 evoab models add-preset my-model --provider my_api --model MODEL_ID
 
-evoab setup --integration metaworld
-evoab run --integration metaworld --deploy local --task reach-v3 \
-  --recipe agentic --model my-model --no-sam3 --output-dir ./runs
-evoab studio --runs-root ./runs          # open http://127.0.0.1:8770 to replay
+evoab images pull libero                              # AllenAI's LIBERO image + EvoAB's dependencies, once
+evoab benchmarks tasks libero                         # 5 suites, 130 tasks: what each suite tests
+evoab benchmarks tasks libero --suite libero_spatial  # its 10 task IDs (SUITE/TASK)
+evoab run --benchmark libero --recipe tools --model my-model --output-dir ./runs \
+  --task libero_spatial/pick_up_the_black_bowl_between_the_plate_and_the_ramekin_and_place_it_on_the_plate
+evoab replay ./runs                                    # step through what the agent saw, did and spent
 ```
 
-Prefer a coding agent? Paste this into Claude Code, Codex or similar on the target machine:
+Or paste this into a coding agent on the target machine:
+*Install EvoAB by following the "Install" section of https://github.com/Elvin-yk/EvoAB/blob/main/docs/guide.md; ask me before any sudo.*
 
-```text
-Install EvoAB on this machine by following the "Install" section of
-https://github.com/Elvin-yk/EvoAB/blob/main/docs/guide.md
-Ask me before any command that needs sudo, and tell me the Studio URL when done.
-```
+## Try these
+
+| Command | What it does |
+|---|---|
+| `evoab run --benchmark calvin --task open_drawer --recipe tools --model my-model` | One agent calls robot tools on a CALVIN task |
+| `… --recipe code` | The agent writes and runs Python programs against the robot API |
+| `… --recipe action` | The model emits action chunks itself, as in Astranomy's Direct form |
+| `… --set 'roles.main.act=[tools,code,action]'` | One agent that may call a tool, run a program or emit a chunk at each step |
+| `… --set inputs.depth=false` | Same method, RGB-only observations |
+| `… --recipe examples/recipes/policy.yaml` | A VLA policy as one more tool (`actor_act`) |
+| `evoab benchmarks tasks calvin` | Tasks with their instruction and step limit |
+| `evoab methods list` | Every method and where its `method.yaml` lives |
 
 ## Methods
 
-A method is a directory with `method.yaml` (the recipe) and `CARD.md` (paper,
-setting, results). Any agent and any model preset runs any method; only external
-evaluators bring their own agent.
+An agent acts in three ways. Each is a built-in method (`method.yaml`, commented
+line by line, and `CARD.md`), and a recipe can enable any combination:
 
-| Method | Paradigm | How it acts |
-|---|---|---|
-| `agentic` | orchestrate | Tool calls: skills, scene, motion, finish |
-| `clean` | orchestrate | Four tools, compact results |
-| `direct_policy` | direct | One action chunk per stateless inference ([Astranomy](https://research.nvidia.com/labs/srl/projects/astranomy/) Direct) |
-| `code_as_policy` | code | Python programs against the robot API |
-| `agent_policy` | orchestrate + policy | Tool calls plus a VLA actor |
-| `planner_direct` | orchestrate + direct | A planner delegates sub-goals to a Direct controller |
-| `tool_team` | orchestrate | Studio agent cards: roles, tools and delegation |
-| `code_iterate` | code | Programs carried across episodes |
-| `rua` | orchestrate | Paper setting of [RUA](https://arxiv.org/abs/2611.01560), native |
-| `rua_upstream` | orchestrate | The original uni-robot-agent package as an external evaluator |
-| `q0_preview_upstream` | orchestrate | Qoo Tech's Q0-Preview as an external evaluator |
+<!-- method-zoo:start -->
 
-```bash
-evoab methods list --integration robodojo
-evoab methods show planner_direct
-evoab run --integration robodojo --deploy local --task stack_bowls --no-sam3 \
-  --recipe planner_direct --model my-model --set controller_calls=4
-```
+| Method | Paradigm | Paper / project | Status | Benchmarks run | Best result |
+|---|---|---|---|---|---|
+| [`action`](evoab/methods/action/CARD.md) | `action` | [Astranomy: an empirical study of GPT-6 Astra as a native robot policy](<https://research.nvidia.com/labs/srl/projects/astranomy/>) | builtin | — | — |
+| [`code`](evoab/methods/code/CARD.md) | `code` | [Code as Policies](<https://arxiv.org/abs/2209.07753>)<br>[CaP-X: benchmarking and improving coding agents for robot manipulation](<https://arxiv.org/abs/2603.22435>) | builtin | — | — |
+| [`tools`](evoab/methods/tools/CARD.md) | `tools` | — | builtin | — | — |
+
+<!-- method-zoo:end -->
+
+Benchmarks and best results come from measurements in the method cards.
+
+Everything else is a recipe option over these three: a VLA policy as a tool
+([`policy.yaml`](examples/recipes/policy.yaml)), programs kept across episodes
+as in RAX ([`code_iterate.yaml`](examples/recipes/code_iterate.yaml)), a
+three-tool baseline ([`clean.yaml`](examples/recipes/clean.yaml)), all three ways
+in one session ([`all.yaml`](examples/recipes/all.yaml)), or several roles that
+delegate to each other. More reproductions are on the
+[method roadmap](https://github.com/Elvin-yk/EvoAB/issues/34).
 
 ## Environments
 
-| Type | Integrations |
-|---|---|
-| Simulation | RoboDojo, MetaWorld, LIBERO / LIBERO-Plus / LIBERO-PRO, RoboTwin 2.0, RMBench, CALVIN, RoboLab, DexJoCo |
-| Experimental | BEHAVIOR (R1Pro), IsaacLab Arena (G1), NaVILA (Go2) |
-| Real robot | ARX ONE, Piper-X |
+| Environment | Robot | Notes |
+|---|---|---|
+| LIBERO · LIBERO-PRO | Panda, MuJoCo | Standard and robustness suites; policy tool (StarVLA) on LIBERO |
+| CALVIN | Panda, PyBullet | One task per episode; policy tool (StarVLA) |
+| Your own | Any | Name your Docker image in a manifest |
 
-Benchmarks with a container recipe deploy as Docker runtimes in one step
-(Studio: 设置 → 评测集 → 部署).
+Policy and SAM3 services are yours to start; pass `--action-model-url` or `--sam3-url`.
+Preparing each environment: [benchmarks](docs/benchmarks.md).
 
 ## Documentation
 
-| Document | For |
-|---|---|
-| [Guide](docs/guide.md) | Install, models, Studio, running from the command line, methods and recipes, results, Python SDK |
-| [Architecture](docs/architecture.md) | How EvoAB is built and how to extend it: components, tools, environments, robots, agents |
-| [Benchmarks](docs/benchmarks.md) | Preparing each simulator and real robot |
-| [AGENTS.md](AGENTS.md) | Development rules for people and coding agents working on this repository |
+[Guide](docs/guide.md) (install, models, running, recipes, results, SDK) ·
+[Architecture](docs/architecture.md) (how it is built and extended) ·
+[Benchmarks](docs/benchmarks.md) (preparing environments) ·
+[AGENTS.md](AGENTS.md) (rules for contributors and coding agents)
 
 ## Contributing
 
-Tasks are posted as issues on the [task board](https://github.com/Elvin-yk/EvoAB/issues/11);
-anyone can claim one. Read [AGENTS.md](AGENTS.md) first. Develop from a source
-checkout with `pip install -e '.[dev,agent]'`, add focused tests for new
-behavior, and open pull requests against current `main` that link their issue.
-Report bugs with the command, `evoab doctor --json` output and the run
-directory's `result.json`; never paste credentials.
+Work is posted as issues on the [task board](https://github.com/Elvin-yk/EvoAB/issues/11);
+anyone can claim one. Decisions are collected in
+[#42](https://github.com/Elvin-yk/EvoAB/issues/42). Read [AGENTS.md](AGENTS.md),
+develop with `uv pip install -e '.[dev,agent]'`, and open pull requests against
+`main` that link their issue.
 
 ## License
 
-MIT, see [LICENSE](LICENSE). Third-party code, assets and models keep their own
-licenses, for example [RoboDojo](evoab/integrations/robodojo/UPSTREAM_LICENSE);
-provenance is recorded in each integration's `SOURCE.md`.
+MIT. Third-party code, assets and models keep their own licenses; each
+benchmark package's `SOURCE.md` records its provenance.

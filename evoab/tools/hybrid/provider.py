@@ -1,5 +1,5 @@
 """Independent model-facing actor collaboration tools."""
-from evoab.execution.scheduler import ToolExecutionPolicy
+from evoab.runtime.scheduler import ToolExecutionPolicy
 from evoab.tools.presentation import state_for_model
 from evoab.tools.scene.perception import snapshot_images, snapshot_metadata
 from evoab.tools.toolkit import (
@@ -51,16 +51,6 @@ def tool_specs(binding=None, reviewer=None):
                     "currently_attempting": {"type": "string"}, "remaining": {"type": "array", "items": {"type": "string"}}},
                     ("verified_completed", "currently_attempting", "remaining"))}, ("instruction", "active_groups")))
     return [spec]
-
-
-def unavailable_tools(episode):
-    """Declare the disabled tool for explicit visibility ablations only."""
-    def unavailable(**arguments):
-        from evoab.services.environment.contracts import RequestRejected
-        episode.require_active()
-        raise RequestRejected("actor_act is unavailable without a configured actor and binding")
-    return bind_tools(tool_specs(), provider_id="hybrid",
-                      handlers={"actor_act": unavailable}, invoke=episode.invoke)
 
 
 class HybridTools(ToolProvider):
