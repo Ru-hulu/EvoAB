@@ -31,6 +31,7 @@ EVENT_LABELS = {
     "verification_accounting_pending": "Verification Call Awaiting Storage",
     "ToolCallBatch": "Tool Call Batch",
     "ToolQueueSnapshot": "Tool Queue Snapshot",
+    "BackgroundJobProgress": "Background Job Progress",
     "AssistantText": "Assistant Message",
     "ReasoningSummary": "Reasoning Summary",
     "AgentActivity": "Agent Activity",

@@ -247,3 +247,45 @@ host directories mounted at the same paths; `gpu = true` requests the GPU.
 evoab images pull NAME
 evoab run --benchmark NAME --task TASK …
 ```
+
+## RoboDojo training
+
+Run the training worker on the host that provides the RoboDojo simulation
+runtime. Install the training extra on that host and prepare an RLSetting using
+[EnvironmentSettingCode](agent_skills/environment-setting-code/SKILL.md).
+
+The `training.adapter` field refers to a trusted Python file relative to the
+RLSetting. Its `make_environment(setting)` creates one isolated RoboDojo
+simulator and returns the `RoboDojoBinding` from
+[`evoab.servers.training.rollout`](../evoab/servers/training/rollout.py).
+
+- Declare Box observation and action spaces and a finite episode step limit.
+- `restore(scene, sample, snapshot, seed)` applies the layout and recorded
+  boundary, verifies the restored robot and object state, and returns the
+  measured observation and confirmed `EvaluationStart`. Terminal samples with
+  no snapshot must be reproducible from their declared numeric state and layout.
+- `signals(stage)` evaluates the entry, success and failure predicates and
+  supplies a dense reward when configured. Returning `reward=None` uses the
+  default sparse reward. `step(action)` returns the observation and the native
+  terminated and truncated flags. `close()` releases the simulator.
+
+For an agent recipe on a custom benchmark, select `rl_sop` with
+`options.settings_root` pointing to the directory of prepared settings.
+`options.python` can select a separate interpreter on the training host. For a
+dedicated training workflow, `evoab rl-sop taskname_subname_RLSetting.json`
+starts the same job without a robot episode deadline or an LLM connection.
+When using an agent recipe, set its episode timeout long enough to include the
+training job.
+
+The tool accepts `rl_setting_path` and an optional `stop_success_rate` in
+`(0, 1]`, default `0.95`. The LOOP reports progress every five minutes and
+publishes terminal results when the worker exits. The worker allows five hours
+for the run, including audit and evaluation, and up to thirty minutes for each
+training block. An evaluation episode times out when it reaches the adapter's
+step limit. These episodes count in the success-rate denominator.
+
+Twenty percent of the layouts are held out consistently across stages. Evaluation
+uses their fixed snapshots and seeds and measures success from each stage to
+the end of the subtask. The output directory contains the worker log, a progress
+JSON, and, after passing, `policy.zip` and `taskname_subname.json` with the entry
+condition, example start state, policy I/O, and evaluation results.

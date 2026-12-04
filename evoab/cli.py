@@ -209,6 +209,7 @@ def build_parser(integration_spec=None) -> argparse.ArgumentParser:
     # Resource commands are dispatched before this parser runs (see main); listed here for --help.
     subparsers.add_parser("images", help="Pull, check, list and remove benchmark images", add_help=False)
     subparsers.add_parser("robots", help="List robots or inspect a prepared robot service", add_help=False)
+    subparsers.add_parser("rl-sop", help="Train and evaluate a prepared RoboDojo curriculum", add_help=False)
     for name, text in WORKBENCH_COMMANDS.items():
         subparsers.add_parser(name, help=text, add_help=False)
     return parser
@@ -223,6 +224,9 @@ def main(argv=None, *, _supervised=False) -> None:
     if argv and argv[0] == "ob-proxy":
         from evoab.envs.observation.toolpackage.cli import main as ob_proxy_main
         raise SystemExit(ob_proxy_main(argv[1:]))
+    if argv and argv[0] == "rl-sop":
+        from evoab.tools.rl_sop.cli import main as train_main
+        raise SystemExit(train_main(argv[1:]))
     # Same operations as Studio; they need no integration or run configuration.
     if argv and argv[0] == "robots":
         from evoab.apps.workbench.robots import main as robots_main

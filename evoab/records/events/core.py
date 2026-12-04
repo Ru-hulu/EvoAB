@@ -110,6 +110,16 @@ class ToolQueueSnapshot(Event):
     resources: dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass(kw_only=True)
+class BackgroundJobProgress(Event):
+    """A LOOP heartbeat or terminal output from an external tool worker."""
+
+    tool_name: str
+    job_id: str
+    status: str
+    detail: dict[str, Any]
+
+
 @dataclass
 class AgentActivity(Event):
     """Normalized agent activity without task-specific semantics."""
