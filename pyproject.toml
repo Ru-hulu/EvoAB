@@ -40,6 +40,7 @@ Homepage = "https://github.com/Elvin-yk/EvoAB"
 # The built-in agent: model providers, presets and usage accounting.
 agent = ["nanobot-ai==0.4.1", "scipy>=1.10"]
 benchmarks = ["scipy>=1.10", "PyYAML>=6,<7"]
+training = ["stable-baselines3>=2.4,<3"]
 dev = ["build>=1", "twine>=6", "tomli-w>=1"]
 
 [project.scripts]

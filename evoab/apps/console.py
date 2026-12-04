@@ -19,6 +19,7 @@ from rich.text import Text
 from evoab.records.events import (
     AgentActivity,
     AssistantText,
+    BackgroundJobProgress,
     ErrorEvent,
     Event,
     ReasoningSummary,
@@ -58,6 +59,11 @@ class ConsoleRenderer:
 
         if isinstance(event, ToolQueueSnapshot):
             self._panel.update_queues(event.resources)
+            return
+
+        if isinstance(event, BackgroundJobProgress):
+            self._main(event, _result_render(event.tool_name, event.status in {"running", "succeeded"},
+                {"job_id": event.job_id, "status": event.status, **event.detail}))
             return
 
         if isinstance(event, AgentActivity):

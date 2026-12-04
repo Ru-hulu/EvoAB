@@ -45,13 +45,22 @@ condition in the same scene and its boundary state can be restored. Check
 sample counts for each scene and stage. Report any shortfall and its main
 rejection reasons, and mark the setting `draft`.
 
+## Prepare the training adapter
+
+Write `taskname_subname_adapter.py` beside the setting and record its relative
+path in `training.adapter`. Use the [RoboDojo training binding](../../benchmarks.md#robodojo-training)
+to implement the stage conditions, rewards, observations, actions and state
+restoration. Check the start and terminal samples with the same conditions the
+trainer will use. Save a terminal snapshot when the recorded state and layout
+alone cannot reconstruct that boundary.
+
 ## Write the setting
 
 Save the setting as `taskname_subname_RLSetting.json`.
 The [RLSetting template](assets/stack_bowls_place_bowl_RLSetting.json) shows
 the output structure and sample counts with synthetic data marked `draft`.
-Its `reset_ref` values are `null` because it has no captured snapshots. Use
-a JSON parser to inspect its metadata and a few sample points.
+Its `reset_ref` and `training.adapter` values are `null`. Use a JSON parser to
+inspect its metadata and a few sample points.
 
 - `task`, `subtask`, and `status` identify the task and readiness.
 - `environment` holds the RoboDojo scene, sampling counts, and object layouts.
@@ -65,6 +74,6 @@ a JSON parser to inspect its metadata and a few sample points.
   through the same final success condition.
 
 Read the JSON back and check counts, scene IDs, sample values, pose coverage,
-boundary conditions, and adjacent-stage handoffs. Mark validated training input
-`ready`. Mark illustrative sample data `synthetic_example` and its setting
-`draft`.
+boundary conditions, and adjacent-stage handoffs. Mark the setting `ready`
+after checking it with the adapter. Mark illustrative sample data
+`synthetic_example` and its setting `draft`.

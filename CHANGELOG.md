@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Add the opt-in `RL_SOP` tool for RoboDojo training. It starts a worker from a
+  ready RLSetting and its `training.adapter`. The agent loop publishes progress
+  and validated policy artifacts. The fixed-state evaluation helper now lives
+  in `evoab.servers.training.evaluation`.
+
 - Agents stop at a confirmed finish, native episode end, cancellation or deadline.
   A confirmed finish supplies the final summary. Consumers of agent traces should
   accept a final tool round without a subsequent model-written answer.

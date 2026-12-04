@@ -231,6 +231,19 @@ explicitly submit asynchronous work and retrieve its result through the job API.
 Tools report what an action did in `ToolOutput.action` (`executed` none/some/unknown,
 `stopped`, `operator_required`); the executor never reads tool-specific fields.
 
+`RL_SOP` is a submission tool. Its completed call returns an accepted training
+ID while a separate worker owns the training simulator. The toolkit registers
+the job handle and the agent LOOP emits `BackgroundJobProgress` events on
+heartbeats and exit. The standalone training command uses the same LOOP
+outside the robot episode lifecycle. See [RoboDojo training](benchmarks.md#robodojo-training).
+
+The training worker splits layouts once for the entire curriculum. It restores
+start and terminal samples and verifies their declared boundary predicates. A PPO
+round samples layouts and starts for one stage and executes the remaining stages
+in succession. After a training block it evaluates the current weights from the fixed
+validation starts of every open stage. Promotion and export require the configured
+success rate for every checked stage with those same weights.
+
 ## Extend EvoAB
 
 | To add | Do this |
@@ -276,6 +289,7 @@ before solving.
 python scripts/validation/recipe_composition.py     # recipes, roles, experience, run_program
 python scripts/validation/tool_composition.py       # tool schemas, visibility, prompts, act combinations
 python scripts/validation/episode_stop.py           # terminal rounds, queued commands, receipt reconciliation
+python scripts/validation/rl_sop.py                 # held-out evaluation, curriculum and training heartbeats with fixtures
 python scripts/validation/calvin_actor.py           # CALVIN Hybrid execution against fixture services
 python scripts/validation/libero_actor.py           # LIBERO policy observation and native action binding
 python scripts/validation/observation_toolpackage.py

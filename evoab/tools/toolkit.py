@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Callable, Literal
 from evoab.records.telemetry.logging import get_logger
 
 if TYPE_CHECKING:
+    from evoab.runtime.background import BackgroundJob
     from evoab.runtime.episode import Stop
 
 logger = get_logger("toolkit")
@@ -73,6 +74,7 @@ class ToolOutput:
     model_view: Callable[[dict[str, Any]], dict[str, Any]] | None = field(default=None, repr=False)
     # Read by the executor only; to_dict() never serializes it.
     action: ActionOutcome | None = None
+    background_job: BackgroundJob | None = field(default=None, repr=False)
 
     def to_dict(self, *, for_model: bool = False) -> dict[str, Any]:
         """Keep internal call status; name its meaning explicitly on the model wire."""
@@ -110,6 +112,9 @@ class Toolkit:
     """Register tools, expose schemas, and dispatch calls."""
 
     def __init__(self, *, stop_condition: Callable[[], Stop | None] = lambda: None):
+        from evoab.runtime.background import BackgroundJobs
+
+        self.background_jobs = BackgroundJobs()
         self._stop_condition = stop_condition
         self._tools: dict[str, ToolDef] = {}
         self._event_bus: Any = None
@@ -182,6 +187,8 @@ class Toolkit:
 
         if result_transform is not None:
             result = result_transform(result)
+        if result.background_job is not None:
+            self.background_jobs.track(name, result.background_job)
         # After the transform, so a replacement result keeps the tool's model view.
         result.model_view = tool_def.model_view
         self.record_result(name, input_dict, result, tool_execution_seq=tool_execution_seq)

@@ -12,7 +12,9 @@ provider connections, request APIs, retries and usage accounting. Two loops:
 
 from __future__ import annotations
 
+import asyncio
 import inspect
+import json
 import time
 from functools import partial
 from pathlib import Path
@@ -156,29 +158,49 @@ class NativeAgent:
                 session_dir=call_dir, role=resolved_role, preset=self.preset,
             ))
 
+        async def execute_agent():
+            try:
+                return await AgentRunner().run(spec)
+            except EpisodeStopped as stopped:
+                return AgentRunResult(final_content=stopped.stop.message, messages=[], stop_reason=stopped.stop.reason,
+                                      tools_used=hook.tools_used, round_usages=hook.round_usages)
+
         async def go():
             with (execution_role(resolved_role, role_run or ""), llm_usage_source("api"),
                   llm_call_scope(call_dir, role_run=role_run, role=resolved_role, phase="agent", preset=self.preset,
                                  observe_attempt=hook.observe_model_attempt)):
-                return await AgentRunner().run(spec)
+                if role_run is not None or not hasattr(toolkit, "background_jobs"):
+                    return await execute_agent(), []
+                from evoab.agent.heartbeat import follow_jobs
+
+                run = asyncio.create_task(execute_agent())
+                try:
+                    emit = event_bus.emit if event_bus is not None else lambda event: None
+                    updates = await follow_jobs(run, toolkit.background_jobs, self.control, emit)
+                    return await run, updates
+                finally:
+                    if not run.done():
+                        run.cancel()
+                        await asyncio.gather(run, return_exceptions=True)
 
         observer = hook.observe_event
         if event_bus is not None:
             event_bus.subscribe(observer)
         try:
-            outcome = client._loop.run_until_complete(go())
-        except EpisodeStopped as stopped:
-            outcome = AgentRunResult(final_content=stopped.stop.message, messages=[], stop_reason=stopped.stop.reason,
-                                     tools_used=hook.tools_used, round_usages=hook.round_usages)
+            outcome, updates = client._loop.run_until_complete(go())
         finally:
             if event_bus is not None:
                 event_bus.unsubscribe(observer)
             client.close()
         round_usages = getattr(outcome, "round_usages", None) or ()
         usage = sum_usages(round_usages, requests_per_item=1)
+        message = outcome.final_content or ""
+        if updates:
+            results = "\n".join(json.dumps(update, ensure_ascii=False) for update in updates)
+            message = "\n\n".join(filter(None, (message, results)))
         return AgentResult(
             success=outcome.error is None and outcome.stop_reason not in {"timeout", "cancelled"},
-            message=outcome.final_content or "", error=outcome.error,
+            message=message, error=outcome.error,
             stop_reason=None if outcome.stop_reason == "completed" else outcome.stop_reason,
             turns_used=len(outcome.round_usages), tool_calls=len(outcome.tools_used),
             steps_used=len(outcome.round_usages) + len(outcome.tools_used), elapsed_s=time.time() - started,
