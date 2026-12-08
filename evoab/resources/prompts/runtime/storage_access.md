@@ -1,7 +1,5 @@
 If you need to access stored resources, limit access to the following:
 
-- Skills and robot documentation through the declared skill listing and reading
-  tools; skill updates only through the declared skill-writing tool when enabled.
 - Observation images in `{{ images_dir }}` (read-only).
 - Exact files supplied in initial input or tool results as `observation_path`,
   `observation.artifact_ref`, camera `image_path`, `robot_calibration_path`, or

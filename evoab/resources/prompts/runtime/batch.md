@@ -1,5 +1,5 @@
 Batch independent reads and perception queries when their inputs are
-already known. Resource scheduling determines whether calls can overlap. Receive a required image, snapshot_id or skill result before
+already known. Resource scheduling determines whether calls can overlap. Receive a required image or snapshot_id before
 planning work that depends on it. Batch independent queries rather than
 spending a separate decision round on each one.
 Here, a batch means multiple tool calls in one model response, not one call

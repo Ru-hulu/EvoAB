@@ -1,7 +1,7 @@
 """Model-only result views for clean manipulation; execution records stay intact."""
 from copy import deepcopy
 
-from evoab.context.prompt import PromptContribution
+from evoab.agent.context.prompt import PromptContribution
 from evoab.tools.gripper.pose import quaternion_to_rpy
 from evoab.tools.presentation import round_physical
 
@@ -76,8 +76,8 @@ def feedback_view(feedback):
             or (feedback.get("ik_statistics") or {}).get("ik_request_failures", 0)):
         return deepcopy(feedback)
     result = deepcopy(feedback)
-    for key in ("goal_recovery", "ik_statistics", "control_frames", "profile",
-                "requested_max_steps", "requested_steps", "action", "stop_evidence", "no_execution"):
+    for key in ("goal_recovery", "ik_statistics", "control_frames", "motion_parameters",
+                "requested_max_steps", "action", "stop_evidence", "no_execution"):
         result.pop(key, None)
     # Keep aggregate pose arrival: public tool descriptions explicitly name it.
     for arm in result.get("arms", {}).values():

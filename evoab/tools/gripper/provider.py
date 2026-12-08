@@ -1,20 +1,28 @@
 """Model-facing arm-pose and scalar-gripper operations."""
 from __future__ import annotations
 
-from evoab.context.prompt import PromptContribution
-from evoab.execution.scheduler import ToolExecutionPolicy
-from evoab.services.environment.contracts import EpisodeInfo, RequestRejected
+from collections.abc import Collection
+
+from evoab.agent.context.prompt import PromptContribution
+from evoab.runtime.scheduler import ToolExecutionPolicy
+from evoab.envs.protocol.contracts import (
+    GRIPPER_PATH_CHECK, LIVE_ROBOT_STATE, POSE_PATH_IK, BaseCommand, BodyPathCheckRequest, EpisodeInfo, GripperPathCheckRequest,
+    PosePathCheckRequest, RequestRejected, StepRequest, TorsoCommand,
+)
+from evoab.tools.gripper.body import body_command, target_fields
 from evoab.tools.toolkit import ActionOutcome, ToolOutput, ToolProvider, ToolSpec, bind_tools, schema
-from evoab.tools.gripper.contracts import MOTION_PROFILES, GripperRequest, HoldRequest, MoveRequest, motion_profiles
+from evoab.tools.gripper.contracts import MotionParameters, MoveRequest, StationaryRequest, motion_parameters
 from evoab.tools.gripper.opening import native_opening, normalized_opening_tolerance
-from evoab.tools.gripper.motion import ClientPrimitiveBackend, MotionExecutor, motion_execution
+from evoab.tools.gripper.motion import ClientPrimitiveBackend, MotionExecutor, motion_execution, nominal_pose_path
 from evoab.tools.presentation import round_physical, state_for_model
 from evoab.tools.scene.perception import snapshot_images, snapshot_metadata
 
 POSE6 = {"type": "array", "items": {"type": "number"}, "minItems": 6, "maxItems": 6,
          "description": "Absolute world grasp-site [x,y,z,roll,pitch,yaw]; metres and fixed-axis XYZ radians, R=Rz(yaw)@Ry(pitch)@Rx(roll)."}
 OPENING = {"type": "number", "minimum": 0, "maximum": 1, "description": "Normalized opening: 0=closed, 1=open."}
-NAMES = ("move", "grasp", "release", "hold")
+CHECK_MOVE_FEASIBILITY = "check_move_feasibility"
+NAMES = ("move", CHECK_MOVE_FEASIBILITY)
+GRIPPER_COMMANDS = {"close": 0.0, "open": 1.0}
 # Motion stops after which the requested action did not finish as planned.
 INCOMPLETE_STOPS = frozenset({"planning_rejected", "unsafe_motion", "tracking_interrupted", "native_end",
                               "operator_recovery_required",
@@ -24,14 +32,22 @@ INCOMPLETE_STOPS = frozenset({"planning_rejected", "unsafe_motion", "tracking_in
 RECOVERY_FACTS = ("execution_outcome", "stop_confirmed", "requires_operator_recovery")
 
 
+def supports_move_check(capabilities: Collection[str]) -> bool:
+    return {LIVE_ROBOT_STATE, POSE_PATH_IK}.issubset(capabilities)
+
+
 def tool_policies():
-    return {name: ToolExecutionPolicy(resource_key="episode", return_mode="background",
-            concurrency="exclusive", mutates_world=True) for name in NAMES}
+    return {
+        "move": ToolExecutionPolicy(resource_key="episode", return_mode="background",
+                                    concurrency="exclusive", mutates_world=True),
+        CHECK_MOVE_FEASIBILITY: ToolExecutionPolicy(resource_key="episode", concurrency="exclusive"),
+    }
 
 
-def tool_specs(arms, *, opening_models=None, profiles=MOTION_PROFILES, normalized_opening_tolerance=None,
-               execution="stepwise"):
+def tool_specs(arms, *, opening_models=None, parameters: MotionParameters | None = None, normalized_opening_tolerance=None,
+               execution="stepwise", body_fields=None):
     opening_models = opening_models or {}
+    parameters = parameters if parameters is not None else motion_parameters()
     wholepath = execution == "wholepath"
     when = "once after the path" if wholepath else "within the same max_steps budget"
     # Without a metric model, a declared tolerance checks the measured 0-1 opening instead.
@@ -50,69 +66,57 @@ def tool_specs(arms, *, opening_models=None, profiles=MOTION_PROFILES, normalize
         "per-arm execution_target_position/execution_target_quaternion when recovery occurs. ")
     rotation_budget = "" if wholepath else "Rotation consumes displacement budget. "
     path = (" One move is one preflighted path: the environment checks the whole path before dispatch, runs it "
-            "without intermediate stops and arrival is checked once. The profile increment is a path segment, not "
+            "without intermediate stops and arrival is checked once. The configured increment is a path segment, not "
             "a speed, and increment times max_steps bounds travel. A distant or blocked target may stop at "
             "reachable_prefix, which is not the original goal." if wholepath else "")
-    holding = ("holding every arm joint at its measured angle in one command; steps sets its duration in control "
-               "periods. An arm resting outside the end-effector workspace is reported in hold_reports and does not "
-               "stop the gripper command" if wholepath else "holding fresh arm poses")
     if opening_models and set(opening_models) != set(arms):
         raise ValueError("Opening calibration must cover all tool arms")
-    opening_key = "gripper_opening_m" if opening_models else "gripper"
-    opening = ({"type": "number", "minimum": 0,
-                "maximum": max(m["max_opening_m"] for m in opening_models.values()),
-                "description": "Full inward pad gap in metres; 0 requests native preload closure. Omit to retain the drive target."}
-               if opening_models else OPENING)
     arm = {"type": "string", "enum": list(arms)}
-
-    def targets(properties=None, required=()):
-        return {"type": "array", "minItems": 1, "maxItems": len(arms),
-                "items": schema({"arm": arm, **(properties or {})}, ("arm", *required))}
-
-    budget = {"type": "integer", "minimum": 1, "maximum": 24, "default": 24}
-    position_tolerance = {"type": "number", "minimum": .001, "maximum": .1}
-    orientation_tolerance = {"type": "number", "minimum": .02, "maximum": .5}
-    profiles = "; ".join(
-        f"{name}: {limits.max_step_m:g}m increments/{limits.position_tolerance_m:g}m position/{limits.orientation_tolerance_rad:g}rad orientation tolerance"
-        for name, limits in profiles.items()
-    )
-    specs = [
-        ToolSpec("move",
-            "Move coordinated arms to absolute world grasp-site poses [x,y,z,roll,pitch,yaw], in metres and fixed-axis XYZ radians (R=Rz(yaw)@Ry(pitch)@Rx(roll)). All six values are required; both position and orientation are checked against the original goal and its tolerances. Copy the measured orientation to translate without reorienting, or the measured position to rotate in place. Omitted gripper preserves the previous command; a supplied opening applies during motion, not after arrival. "
-            f"Profiles: {profiles}. Profiles add no offset. Tolerances define final arrival around the original goal. {waypoint_recovery}Position and orientation interpolate together; one goal does not express 'move then rotate'. Use separate calls and inspect completed feedback before dependent actions. {rotation_budget}These are target bounds, not collision guarantees. Unlisted arms hold; target list order is not a sequence. Inspect feedback.pose_reached, targets_reached, per-arm opening_reached, steps_executed and stop_reason. {tracking}{after_arrival} opening_stalled/opening_unavailable are not target completion or contact evidence. Omitted opening retains the complete drive intent without requiring a held object to close to zero. Pose arrival is not object contact. Returns state, feedback, snapshot_id and final RGB images from the first scene camera and participating arms' wrists when available." + path,
-            schema({"profile": {"type": "string", "enum": list(MOTION_PROFILES), "default": "standard"},
-                    "targets": targets({"pose": POSE6, opening_key: opening}, ("pose",)),
-                    "max_steps": budget, "position_tolerance_m": position_tolerance,
-                    "orientation_tolerance_rad": orientation_tolerance}, ("targets",))),
-        *[ToolSpec(name,
-            f"{verb} selected grippers while {holding}. Reports executed control steps and measured opening; object attachment or release must be verified from observations. Returns snapshot_id and final RGB images from the first scene camera and participating arms' wrists when available; inspect the object effect. Shared control-step budget 1..12; unlisted arms hold.",
-            schema({"targets": targets({"opening_m": opening} if opening_models and name == "release" else {}), "steps": {"type": "integer", "minimum": 1, "maximum": 12, "default": 6}}, ("targets",)))
-          for name, verb in (("grasp", "Close"), ("release", "Open"))],
-        ToolSpec("hold",
-            ("Hold every arm joint at its measured angle and existing gripper commands, in one command lasting steps "
-             "control periods. steps=1..40; native" if wholepath else
-             "Advance physics holding measured arm poses and existing gripper commands. steps=1..40; native")
-            + " termination stops early. Returns snapshot_id and the first scene camera RGB image when available. Inspect completed feedback and images; this consumes action steps.",
-            schema({"steps": {"type": "integer", "minimum": 1, "maximum": 40, "default": 1}})),
-    ]
+    gripper_command = {"type": "string", "enum": list(GRIPPER_COMMANDS)}
+    target_fields = {"arm": arm, "pose": POSE6, "gripper": gripper_command}
     if opening_models:
-        from dataclasses import replace
-        notes = {
-            "move": " gripper_opening_m is a full pad gap in metres; omit to retain the drive target.",
-            "release": " Optional opening_m per target requests a partial opening in metres; omission opens fully.",
+        target_fields["gripper_opening_m"] = {
+            "type": "number", "minimum": 0, "maximum": max(m["max_opening_m"] for m in opening_models.values()),
+            "description": "Full inward pad gap in metres. Supply either this field or gripper.",
         }
-        specs = [replace(spec, description=spec.description.replace("gripper_targets", "gripper_openings_m")
-                         + notes.get(spec.name, "")) for spec in specs]
-    return specs
+    else:
+        target_fields["gripper"] = {"anyOf": [gripper_command, OPENING]}
+    targets = {"type": "array", "minItems": 1, "maxItems": len(arms), "items": schema(target_fields, ("arm",))}
+
+    budget = {"type": "integer", "minimum": 1, "maximum": 40,
+              "description": "Control-step budget for every arm action: pose move, gripper-only change, or hold. "
+                             "Defaults to 24 for pose goals, 6 for gripper-only changes, and 1 for hold. "
+                             "A pose goal may finish early; gripper-only changes and holds normally run the budget. "
+                             "Budget completion does not guarantee opening arrival or a grasp."}
+    tolerance = schema({
+        "position_m": {"type": "number", "minimum": .001, "maximum": .1,
+                       "description": f"Maximum position error from the original pose goal, in metres. Default {parameters.position_tolerance_m:g}."},
+        "orientation_rad": {"type": "number", "minimum": .02, "maximum": .5,
+                            "description": f"Maximum orientation error from the original pose goal, in radians. Default {parameters.orientation_tolerance_rad:g}."},
+    })
+    tolerance["description"] = "Optional pose-arrival accuracy; omit either member to use the embodiment default. Does not set interpolation distance or relax native motion constraints."
+    if body_fields:
+        path += (" Choose exactly one group: arm targets, base, or torso. Base turns then advances. "
+                 "Body targets hold the other joints; wait for measured completion before the next group.")
+    return [
+        ToolSpec("move",
+            "Move to a specified end-effector pose, hold in place, or operate a gripper. Unlisted arms and arms without a pose hold their measured pose. Omitted gripper retains the previous command. "
+            "To grasp, omit pose and set gripper to 'close'; the gripper maintains the closing command even if it grips an object before closing fully. To release, omit pose and set gripper to 'open'. To hold all arms and retain all gripper commands, omit targets. "
+            "max_steps is the only step-budget parameter for pose goals, gripper-only changes, and holds (1-40; defaults 24, 6, and 1 respectively). Gripper-only changes and holds normally execute the requested budget; inspect opening_reached to determine opening arrival. Use a separate call for a gripper-only change and an explicit pose goal. "
+            "Pose goals use [x,y,z,roll,pitch,yaw] in metres and fixed-axis XYZ radians (R=Rz(yaw)@Ry(pitch)@Rx(roll)). All six values are required for a pose goal. A numeric opening on a pose target applies during motion. "
+            f"The embodiment sets interpolation distance ({parameters.max_step_m:g}m). Optional tolerance sets final arrival accuracy around the original pose goal without changing interpolation. {waypoint_recovery}Position and orientation interpolate together; one goal does not express 'move then rotate'. Use separate calls and inspect completed feedback before dependent actions. {rotation_budget}These are target bounds, not collision guarantees. Unlisted arms hold; target list order is not a sequence. Inspect feedback.pose_reached, targets_reached, per-arm opening_reached, steps_executed and stop_reason. {tracking}{after_arrival} opening_stalled/opening_unavailable are not target completion or contact evidence. Omitted opening retains the complete drive intent without requiring a held object to close to zero. Pose arrival is not object contact. Returns state, feedback, snapshot_id and final RGB images from the first scene camera and participating arms' wrists when available." + path,
+            schema({"targets": targets, "max_steps": budget, "tolerance": tolerance, **(body_fields or {})})),
+    ]
 
 
 class GripperTools(ToolProvider):
     provider_id = "gripper"
 
-    def __init__(self, episode, *, names=NAMES):
-        if not names or len(set(names)) != len(names) or not set(names) <= set(NAMES):
-            raise ValueError("Select distinct supported gripper tools")
-        self.names = tuple(names)
+    def __init__(self, episode):
+        can_check = supports_move_check(getattr(episode.description, "capabilities", ()))
+        read_only = episode.description.environment.metadata.get("read_only", False)
+        self.names = tuple(name for name in NAMES if (name != CHECK_MOVE_FEASIBILITY or can_check)
+                           and (name != "move" or not read_only))
         self.episode = episode
         self.opening_models = episode.description.environment.metadata.get("gripper_opening_models", {})
 
@@ -136,16 +140,27 @@ class GripperTools(ToolProvider):
     def get_tools(self):
         return self._bind_tools()
 
-    def get_declared_tools(self):
-        return self._bind_tools()
-
     def _bind_tools(self):
         metadata = self.episode.description.environment.metadata
         specs = tool_specs([arm.name for arm in self.episode.description.environment.arms],
                            opening_models=self.opening_models,
-                           profiles=motion_profiles(metadata.get("motion_profiles")),
+                           parameters=motion_parameters(metadata.get("motion_parameters")),
                            normalized_opening_tolerance=normalized_opening_tolerance(metadata),
-                           execution=motion_execution(metadata))
+                           execution=motion_execution(metadata),
+                           body_fields=target_fields(getattr(self.episode.description, "capabilities", ())))
+        if CHECK_MOVE_FEASIBILITY in self.names:
+            specs.append(ToolSpec(
+                CHECK_MOVE_FEASIBILITY,
+                "Check IK and the robot's configured kinematic guards along the nominal arm waypoints of a move, starting at "
+                "the measured pose and assuming ideal tracking. Accepts the same arguments as move. "
+                "Returns kinematically_feasible and the checked state_version. If a check fails, "
+                "failure identifies the arm, zero-based waypoint index, and reason. If the step "
+                "budget ends before the target, the reason is step_budget_exhausted. "
+                "This check commands no motion and covers only configured model guards."
+                + (" Body targets check the moving robot's swept path and identify the failed group."
+                   if "base" in specs[0].input_schema["properties"] or "torso" in specs[0].input_schema["properties"] else ""),
+                specs[0].input_schema, readonly=True,
+            ))
         return bind_tools([spec for spec in specs if spec.name in self.names], provider_id=self.provider_id,
                           handlers={name: getattr(self, name) for name in self.names}, invoke=self.invoke)
 
@@ -156,6 +171,7 @@ class GripperTools(ToolProvider):
             # A program that failed after acknowledged steps did move, whatever its error says.
             uncertain = output.extra.get("execution_uncertain") is True
             if uncertain or self.episode.state.state_version != before:
+                output.extra["no_execution"] = False
                 executed = "unknown" if uncertain else "some"
                 output.action = ActionOutcome(complete=False, executed=executed, stopped=self._stopped(executed))
         return output
@@ -165,6 +181,8 @@ class GripperTools(ToolProvider):
         # Physical and device environments confirm the stop in the step receipt (stop_confirmed).
         if executed == "unknown":
             return None
+        if facts and facts.get("stop_confirmed") is False:
+            return False
         description = self.episode.description
         simulated = (isinstance(description, EpisodeInfo)
                      and not description.environment.metadata.get("physical_hardware"))
@@ -192,8 +210,8 @@ class GripperTools(ToolProvider):
                     else "none" if feedback.get("no_execution") else "some")
         # A release or explicit opening that missed its target is incomplete; a grasp that stops
         # closing on an object is not.
-        missed_opening = feedback.get("action") != "grasp" and any(
-            arm.get("opening_reached") is False for arm in (feedback.get("arms") or {}).values())
+        missed_opening = any(arm.get("opening_reached") is False and not arm.get("closing_command")
+                             for arm in (feedback.get("arms") or {}).values())
         complete = (not uncertain and feedback.get("targets_reached") is not False
                     and reason not in INCOMPLETE_STOPS and not missed_opening)
         return ActionOutcome(complete=complete, executed=executed, stopped=self._stopped(executed, facts),
@@ -249,29 +267,110 @@ class GripperTools(ToolProvider):
         })
         return self.action_output(reply, cameras=cameras, facts=facts)
 
-    def _metric_targets(self, targets, *, key="gripper_opening_m"):
+    def _move_targets(self, targets):
         converted, feedback = [], {}
         for target in targets:
             row = dict(target)
-            if self.opening_models and "gripper" in row:
-                raise RequestRejected("Use gripper_opening_m in metres; native gripper is not a tool parameter")
-            if key in row:
+            command = row.get("gripper")
+            if "gripper_opening_m" in row:
+                if "gripper" in row:
+                    raise RequestRejected("Choose either gripper or gripper_opening_m")
                 model = self.opening_models.get(row["arm"])
                 if model is None:
                     raise RequestRejected("This arm has no metric opening calibration")
-                row["gripper"], feedback[row["arm"]] = native_opening(row.pop(key), model)
+                row["gripper"], feedback[row["arm"]] = native_opening(row.pop("gripper_opening_m"), model)
+            elif isinstance(command, str):
+                if "pose" in row:
+                    raise RequestRejected("Use 'close' or 'open' with pose omitted")
+                if command not in GRIPPER_COMMANDS:
+                    raise RequestRejected("gripper must be 'close' or 'open' for a named command")
+                row["gripper"] = GRIPPER_COMMANDS[command]
+            elif self.opening_models and "gripper" in row:
+                raise RequestRejected("Use gripper_opening_m for a numeric opening")
             converted.append(row)
         return converted, feedback
 
-    def move(self, targets, profile="standard", max_steps=24,
-                position_tolerance_m=None, orientation_tolerance_rad=None):
-        targets, opening_feedback = self._metric_targets(targets)
-        request = MoveRequest(profile=profile, targets=targets, max_steps=max_steps,
-                              position_tolerance_m=position_tolerance_m,
-                              orientation_tolerance_rad=orientation_tolerance_rad)
+    def _motion_request(self, targets=None, max_steps=None, tolerance=None, *, base=None, torso=None
+                        ) -> tuple[MoveRequest | StationaryRequest | BaseCommand | TorsoCommand, dict]:
+        if base is not None or torso is not None:
+            if any(value is not None for value in (targets, max_steps, tolerance)):
+                raise RequestRejected("Use a body target on its own, without arm options")
+            return body_command(self.episode.description.capabilities, base, torso), {}
+        available = {arm.name for arm in self.episode.description.environment.arms}
+        if targets is None:
+            targets = [{"arm": arm.name} for arm in self.episode.description.environment.arms]
+        closing_arms = {target["arm"] for target in targets if target.get("gripper") == "close"}
+        targets, opening_feedback = self._move_targets(targets)
+        arms = [target["arm"] for target in targets]
+        if not arms or len(set(arms)) != len(arms) or not set(arms) <= available:
+            raise RequestRejected("targets must name distinct supported arms")
+        moving = [target for target in targets if "pose" in target]
+        stationary_grippers = {target["arm"]: target["gripper"] for target in targets
+                               if "pose" not in target and target.get("gripper") is not None}
+        if not moving:
+            if tolerance is not None:
+                raise RequestRejected("tolerance requires a pose goal")
+            if max_steps is None:
+                max_steps = 6 if stationary_grippers else 1
+            request = StationaryRequest(arms=arms, grippers=stationary_grippers,
+                                        max_steps=max_steps, closing_arms=closing_arms)
+            return request, opening_feedback
+        if stationary_grippers:
+            raise RequestRejected("Use a separate move for stationary gripper commands and pose goals")
+        request = MoveRequest(targets=moving, max_steps=24 if max_steps is None else max_steps,
+                              tolerance=tolerance)
+        return request, opening_feedback
+
+    def move(self, targets=None, max_steps=None, tolerance=None, *, base=None, torso=None):
+        request, opening_feedback = self._motion_request(
+            targets, max_steps, tolerance, base=base, torso=torso)
+        if isinstance(request, (BaseCommand, TorsoCommand)):
+            self.episode.require_active()
+            reply = self.episode.env.step(StepRequest(
+                command=request, expected_state_version=self.episode.state.state_version,
+            ))
+            self.episode.accept_primitive(reply)
+            facts = reply.feedback
+            accepted = facts["accepted"]
+            refused = facts.get("execution_outcome") == "none"
+            stop_reason = "targets_reached" if accepted else "planning_rejected" if refused else "tracking_interrupted"
+            feedback = {**facts["diagnostics"], "targets_reached": accepted, "no_execution": refused,
+                        "stop_reason": stop_reason, "steps_executed": reply.state_after.native_steps - reply.state_before.native_steps}
+            return self.action_output(reply.model_copy(update={"feedback": feedback}), facts=facts)
+        if isinstance(request, StationaryRequest):
+            cameras = (self._action_cameras(request.arms) if request.grippers else
+                       [camera.name for camera in self.episode.description.environment.cameras if camera.role == "scene"][:1])
+            return self._run_motion_program(request, "stationary", cameras=cameras or None,
+                                            opening_feedback=opening_feedback)
         return self._run_motion_program(request, "move",
                                         cameras=self._action_cameras([target.arm for target in request.targets]),
                                         opening_feedback=opening_feedback)
+
+    def check_move_feasibility(self, **arguments) -> ToolOutput:
+        request, _ = self._motion_request(**arguments)
+        self.episode.require_active()
+        start = self.episode.env.measure_state()
+        if isinstance(request, (BaseCommand, TorsoCommand)):
+            path, reaches_goal = BodyPathCheckRequest(command=request, start=start), True
+        else:
+            waypoints, reaches_goal = nominal_pose_path(self.episode.description.environment, start.state, request)
+            grippers = (request.grippers if isinstance(request, StationaryRequest) else
+                        {target.arm: target.gripper for target in request.targets if target.gripper is not None})
+            if grippers and GRIPPER_PATH_CHECK in self.episode.description.capabilities:
+                path = GripperPathCheckRequest(waypoints=waypoints, start=start, grippers=grippers)
+            else:
+                path = PosePathCheckRequest(waypoints=waypoints, start=start)
+        result = self.episode.env.check_pose_path(path)
+        evidence = {
+            "kinematically_feasible": result.failure is None and reaches_goal,
+            "state_version": result.state_version,
+            "solved_waypoints": result.solved_waypoints,
+        }
+        if result.failure is not None:
+            evidence["failure"] = result.failure.model_dump(mode="json", exclude_none=True)
+        elif not reaches_goal:
+            evidence["failure"] = {"reason": "step_budget_exhausted"}
+        return ToolOutput(extra=evidence)
 
     def _action_cameras(self, arms):
         cameras = self.episode.description.environment.cameras
@@ -280,23 +379,3 @@ class GripperTools(ToolProvider):
                   if camera.role == "wrist" and (len(self.episode.description.environment.arms) == 1
                                                  or any(arm in camera.name for arm in arms))]
         return scene[:1] + wrists or [camera.name for camera in cameras[:1]]
-
-    def _gripper(self, targets, action, steps):
-        if action == "grasp" and any(set(target) != {"arm"} for target in targets):
-            raise RequestRejected("grasp takes arm names only and preserves the closing preload")
-        targets, opening_feedback = self._metric_targets(targets, key="opening_m")
-        request = GripperRequest(arms=[target["arm"] for target in targets], action=action, steps=steps,
-                                 openings={target["arm"]: target["gripper"] for target in targets if "gripper" in target})
-        return self._run_motion_program(request, "gripper", cameras=self._action_cameras(request.arms),
-                                        opening_feedback=opening_feedback)
-
-    def grasp(self, targets, steps=6):
-        return self._gripper(targets, "grasp", steps)
-
-    def release(self, targets, steps=6):
-        return self._gripper(targets, "release", steps)
-
-    def hold(self, steps=1):
-        cameras = [camera.name for camera in self.episode.description.environment.cameras if camera.role == "scene"]
-        request = HoldRequest(steps=steps)
-        return self._run_motion_program(request, "hold", cameras=cameras[:1] or None)

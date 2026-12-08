@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>EvoAB Studio</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Ccircle cx='12' cy='12' r='9' fill='%23d97757'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/static/studio.css" />
+</head>
+<body>
+  <div class="app" id="app">
+    <aside class="sidebar" id="sidebar" aria-label="运行导航">
+      <div class="sb-top">
+        <div class="brand">
+          <span class="brand-dot" aria-hidden="true"></span>
+          <a class="brand-name" href="#new">EvoAB</a>
+          <span class="build-badge" id="buildBadge" hidden></span>
+        </div>
+        <button class="icon-btn" id="btnToggleSidebar" type="button" title="收起侧栏" aria-label="收起侧栏"></button>
+      </div>
+
+      <button class="sb-new-btn" id="btnNewRun" type="button">
+        <span class="btn-ico" aria-hidden="true"></span>
+        <span>新运行</span>
+      </button>
+
+      <div class="sb-search-wrap">
+        <input class="sb-search" id="sidebarSearch" type="search" placeholder="筛选运行记录…" aria-label="筛选运行记录" />
+      </div>
+
+      <div class="sb-scroll" id="runList"></div>
+
+      <div class="sb-foot">
+        <div class="sb-nav-row" role="navigation" aria-label="工作台管理">
+          <a class="sb-nav-link" href="#settings/models" data-nav="models">
+            <span class="nav-ico" data-icon="spark"></span><span>模型</span>
+          </a>
+          <a class="sb-nav-link" href="#settings/benchmarks" data-nav="benchmarks">
+            <span class="nav-ico" data-icon="cube"></span><span>评测集</span>
+          </a>
+          <a class="sb-nav-link" href="#settings/overview" data-nav="overview">
+            <span class="nav-ico" data-icon="chart"></span><span>用量</span>
+          </a>
+        </div>
+        <button class="sb-foot-btn" id="btnTheme" type="button">
+          <span class="btn-ico" aria-hidden="true"></span>
+          <span id="themeLabel">浅色外观</span>
+        </button>
+        <div class="sb-meta" id="sidebarMeta">连接工作台…</div>
+      </div>
+    </aside>
+
+    <main class="center" id="centerPane">
+      <header class="center-header" id="centerHeader">
+        <div class="center-header-left">
+          <button class="icon-btn" id="btnOpenSidebar" type="button" title="展开侧栏" aria-label="展开侧栏" hidden></button>
+          <div class="center-title-wrap" id="centerTitleWrap"></div>
+        </div>
+        <div class="center-header-right" id="centerHeaderRight"></div>
+      </header>
+      <div class="center-body" id="centerBody"></div>
+    </main>
+
+    <aside class="inspector" id="inspector" aria-label="执行记录与详情" hidden>
+      <div class="insp-header">
+        <div class="insp-title-wrap" id="inspectorTitleWrap"></div>
+        <div class="insp-controls">
+          <span id="inspectorStopWrap"></span>
+          <button class="insp-chip" id="btnFilterKey" type="button" aria-pressed="false" title="只看关键步骤">
+            <span class="chip-ico" aria-hidden="true"></span><span>只看关键</span>
+          </button>
+          <button class="insp-chip" id="btnToggleDetails" type="button" aria-expanded="false" title="展开或折叠运行详情">
+            <span>详情</span><span class="chip-chev" aria-hidden="true"></span>
+          </button>
+        </div>
+      </div>
+      <div class="insp-status" id="inspectorStatus"></div>
+      <div class="insp-details" id="inspectorDetails" hidden></div>
+      <div class="insp-body-wrap">
+        <div class="insp-body" id="inspectorBody"></div>
+        <button class="insp-to-latest" id="btnToLatest" type="button" hidden title="回到底部最新步骤" aria-label="回到底部最新步骤"></button>
+      </div>
+    </aside>
+  </div>
+
+  <div id="popoverRoot" class="popover-root" hidden></div>
+  <div id="modalRoot" class="modal-root" hidden></div>
+
+  <div id="lightbox" class="lightbox" hidden>
+    <div class="lightbox-card">
+      <div class="lightbox-head">
+        <span id="lightboxTitle"></span>
+        <button id="lightboxClose" class="icon-btn" type="button" aria-label="关闭"></button>
+      </div>
+      <img id="lightboxImg" alt="相机帧放大图" />
+    </div>
+  </div>
+
+  <div id="toast" class="toast" hidden role="status" aria-live="polite"></div>
+
+  <script src="/static/steps.js"></script>
+  <script src="/static/stage.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

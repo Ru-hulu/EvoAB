@@ -2,6 +2,535 @@
 
 ## Unreleased
 
+- Simplify the arm `move` and `check_move_feasibility` protocols. Rename `steps`
+  to `max_steps` for gripper-only commands and holds; pose goals keep the same
+  field. All three accept 1-40 control steps, with unchanged defaults of 24 for
+  pose goals, 6 for gripper-only commands and 1 for holds. Budgets remain
+  caller-controlled; execution and stopping policies are unchanged. Stationary
+  feedback now reports `requested_max_steps` instead of `requested_steps`.
+  Whole-path segment and read-only waypoint limits also increase from 24 to 40;
+  update the environment service with the client before using budgets above 24.
+  Replace the flat `position_tolerance_m` and `orientation_tolerance_rad`
+  arguments with optional `tolerance.position_m` and
+  `tolerance.orientation_rad`. Remove the model-facing `profile` argument:
+  interpolation distance and default accuracy now come from the environment's
+  single `motion_parameters` mapping. Migrate `motion_profiles` metadata to
+  that mapping (the previous `standard` values preserve default behavior).
+  Callers that selected `approach` or `precision` should specify their required
+  tolerance explicitly; interpolation is no longer selected per call. Pose
+  feedback records the resolved `motion_parameters` instead of a profile name.
+  Old argument names are rejected; there are no compatibility aliases.
+
+- Transcode opaque RGB PNG model/verifier transport frames to same-resolution
+  JPEG (`quality=85`) via `encode_model_image` (ported from upstream PR #133)
+  in `ImageInbox`, `NativeAgent.run`, and the VLM verifier so inline base64
+  batches stay well below `nanobot`'s 1 MB budget without slow PNG re-encoding
+  or lossy downscaling while keeping stored PNG artifacts untouched.
+
+- `locate` now accepts a `target` object/feature name (required for `pixels`
+  and `triangulate` even when segmentation is enabled; `method=segment`
+  defaults `target` to `prompt`), and tool-calling context maintains a
+  per-object `located_objects` table alongside `robot_state`. The first valid
+  localization for an object adds its entry; later valid localizations with the
+  same normalized name update it in place monotonically by `state_version`
+  without losing other objects or rolling back on failed, unversioned, or
+  historical calls.
+
+- Tool-calling context now maintains a required embodiment-adaptive
+  `robot_state` slot containing two snapshots—immutable Step-0 `initial_pose`
+  and monotonically updated `now_pose` (supporting both standard and `style:
+  compact` `result_view`/`state_view` payloads, and omitting hardcoded
+  top-level `"frame": "world"` in favor of each arm's `control_frame`)—seeded
+  from Turn 1 for both entry and delegated roles so arm-reset tasks never need
+  to re-query `view_env_state(step=0)`. `get_robot_status` emits
+  `state_version` and `step` so mixed live and recorded state reads update
+  `now_pose` monotonically by `(state_version, measured_at)` without rolling
+  back.
+
+- Tool-calling roles now send their original task and instructions and only the
+  most recent tool turn, including parallel calls, receipts and camera frames.
+  Put reference information needed throughout the episode in the initial prompt.
+  Runs still record every round for replay. The model preset's context window
+  bounds the request if a single tool turn is too large.
+
+- Tool and code roles automatically receive every tool their connected episode
+  and services provide. Remove `roles.*.capabilities` and Studio tool lists
+  (including `visible_tools` and card `tools`). Move delegation targets to
+  `roles.*.delegates`, custom Python tools to `inputs.tools_file`, and actor settings to
+  `policy.binding` / `policy.review`. Supply a SAM3 URL for segmentation, or a
+  supported actor URL and checkpoint for `actor_act`. Replace reads of offline
+  `selected_tools` with the run's `tools.json` or `session.tools.list()`.
+  Remove `execution.observation_profile`. Episodes advertising `published_observations`
+  supply the shared snapshot and insight tools to every tool and code role.
+  Compact recipes also expose the complete supported tool set.
+
+- Add the Zerith H1 Pro MuJoCo robot with separately commanded base, torso and
+  dual arms, live body state and collision-aware motion previews. The additional
+  `base` and `torso` targets are capability-gated; existing arm clients keep their
+  arguments. A supported episode can include jaw targets in its pose-path check.
+  Update the client and simulation service together when enabling these capabilities.
+  Body moves use the caller's observed version. H1 preflight and execution
+  accept independent torso moves when a held joint settles past a soft limit.
+
+- Agents stop at a confirmed finish, native episode end, cancellation or deadline.
+  A confirmed finish supplies the final summary. Consumers of agent traces should
+  accept a final tool round without a subsequent model-written answer.
+
+- Load R1 Lite MuJoCo pose-path preflight geometry from the stock robot URDF
+  and capsule profile. The simulator supplies measured state, and the offline
+  checker can load the same stock profile without MuJoCo.
+
+- Share sampled capsule clearance across OpenArm and R1 Lite
+  `check_move_feasibility`. R1 Lite MuJoCo enables the profile with its
+  pose-path check. Calibrated stock hardware can enable the profile with
+  `[kinematics].capsule_self_collision`.
+
+- OpenArm `check_move_feasibility` checks sampled paths for overlap between
+  configured rigid links of the active arm. A `self_collision` failure reports
+  the link pair, signed clearance in metres, and fraction of the failed
+  waypoint segment.
+
+- Decouple `POST /steps` motion receipts from synchronous camera capture and
+  PNG encoding: `EnvironmentService` now publishes sampled step snapshots
+  asynchronously off the step path (flushing before `finish`), supports native
+  compressed camera frames (`image/jpeg`, `image/png`, `image/webp`) without
+  re-encoding, and splits R1 Lite ROS 2 hardware cameras into a dedicated
+  `--cameras-only` reader with 400 ms `image_recording_stride`.
+
+- Expose one simulator-independent pose-path validation API for configured
+  R1 Lite and OpenArm models. OpenArm uses RuboClaw IK/FK outside Gazebo.
+
+- Add OpenArm 2.0 Gazebo pose-path feasibility through the shared
+  `check_move_feasibility` tool, alongside the existing R1 Lite backends.
+  Select the OpenArm simulator with `--robot openarm --backend gazebo`.
+
+- Remove the seven model-facing background job controls. Session calls now
+  return completed results. Remove `job_tools` from custom recipes; explicit
+  SDK submission and internal resource scheduling remain available.
+
+- Archive the robot skill library outside the installed package. Remove the
+  runtime skill capability and `EVOAB_SKILLS_DIR`. Remove `skills` from custom
+  recipe capabilities and episode carry settings; program carry still works.
+
+- Add independent VLM visual verification for custom-instruction and robot runs
+  through the shared verifier (`evoab/servers/verifier/`): `Episode.finalize`
+  forwards overridden benchmark instructions so fixed native detectors do not
+  score custom goals, `evoab.servers.verifier.model` issues independent
+  `success` / `failure` / `insufficient_evidence` verdicts when
+  `native.task_success` is `null` without leaking `scene_outcome`, and
+  `evoab run --verifier-model` / `evoab runs launch --verifier-model` runs the
+  verifier in-process after sealing the trajectory (enabled automatically by
+  Studio and the workbench launcher for custom-instruction and robot runs when
+  no external verifier service is configured).
+- Refine the Studio v2 right-hand execution inspector and run-status
+  projection: unfold **详情** as an inline drawer above the always-visible
+  semantic step rail alongside key-step filtering and a floating jump-to-latest
+  button, render VLM verification verdicts with clickable evidence-frame jump
+  chips and per-step frame-sync pills, classify user-cancelled runs as
+  `interrupted`, and prefer authoritative container native instructions when
+  detecting custom-instruction overrides.
+
+- Rebuild the EvoAB Studio desktop web client (`evoab/apps/studio/static/`) into
+  a three-pane workbench: a searchable run-history sidebar with quick links to
+  models, benchmarks and usage; a single-screen launch canvas (`#new`) with
+  capsule pickers and free-form task instruction input (replacing the old
+  six-step wizard, history table, and split `studio.js`/`run.js`/`direct.js`/
+  `composition.js` scripts); and a run view pairing a large multi-camera stage,
+  physical telemetry bar and outcome card with a full-height semantic
+  `步骤 | 详情` inspector.
+- Unlock optional custom `--instruction` overrides for managed benchmark runs in
+  Studio (`POST /api/runs`) and `evoab runs launch --instruction`. Preserve
+  custom instructions in `LiveMonitor` (`monitor.json`), expose
+  `default_instruction` and `custom_instruction` on run summaries and traces,
+  and report finished custom-instruction benchmark runs whose native verifier
+  returns `task_success: null` as `unverified` instead of `failure`.
+- Hydrate stride-sampled camera images (`observation_sampled` in
+  `trajectory.jsonl`) and per-arm telemetry in both `trace.build_trace` and
+  `direct_trace.build`, allow reading `environment/images/` and legacy
+  `environment/artifacts/images/` frames through Studio's run-file route, and
+  include cached and reasoning token totals in Direct traces.
+
+- R1 Lite hardware with calibrated kinematics now checks each pose step before
+  SDK dispatch. Hardware and MuJoCo use the same IK joint-jump, singularity
+  and optional controller-limit guards. Existing `[kinematics]` configurations
+  pick up the documented defaults. Upgrade episode clients and services
+  together to read the new `joint_jump_rejected` and `singular_configuration`
+  path failures, then restart the service with the installed controller bounds.
+
+- Unify Docker build network resolution across `evoab images pull`, Studio, the
+  SDK and `evoab benchmarks check` (`evoab/envs/docker/network.py`): reachable
+  unauthenticated HTTP(S) host proxies are verified per protocol and forwarded
+  automatically, stale or unreachable proxies are ignored, and mainland China
+  mirrors are selected when direct access to Hugging Face fails
+  (`EVOAB_CONTAINER_BUILD_PROXY=0|1` overrides, including proxies with
+  credentials). Align Studio and `evoab runs launch` reasoning effort choices
+  with `evoab run` (`evoab/config.py:REASONING_EFFORTS`).
+
+- Create `ArtifactStore` `images/` and `artifacts/` directories lazily on write
+  and store managed environment outputs directly under `environment/images/`
+  and `environment/artifacts/` instead of nested `environment/artifacts/...`.
+  Existing readers continue to resolve previously recorded archives.
+
+- The SimpleMemVLA actor can serve the RMBench policy profile. The source
+  checkout includes its pinned reference simulator and baseline recorder in
+  `scripts/validation/` for external policy validation. Managed benchmark
+  discovery continues to use the published simulator catalog.
+
+- For zero-state R1 Lite reachability checks, start the simulator with
+  `--task kinematics_check` and select `--robot r1_lite --backend mujoco`
+  in place of `--benchmark r1_lite_kinematics`. The episode keeps its
+  fixed zero state, fingertip grasp sites, scene camera and read-only tools.
+
+- Move review and merge automation for all changes to CodeRabbit Automatic
+  Approvals and Triage. Replace the two-approval rule with one approval for
+  the current revision and retire the EvoAB merge App workflow. The package
+  build and four installation checks remain required.
+
+- R1 Lite hardware `check_move_feasibility` now uses NumPy and the calibrated
+  URDF. Existing `[kinematics]` settings continue to work. Hardware setup
+  can drop the separate MuJoCo installation step. The R1 Lite simulator
+  supplies its arm geometry to the same waypoint solver.
+
+- R1 Lite simulation and hardware feasibility checks now clamp each arm joint's
+  IK seed angle to its model limits before testing for convergence.
+
+- Select R1 Lite with `--robot r1_lite --backend mujoco` or `--backend hardware`
+  and a prepared episode URL. These replace `--benchmark r1_lite_mujoco` and
+  `--benchmark r1_lite` in scripts and SDK configuration. Restart the simulator
+  using `python -m evoab.embody.r1_lite.mujoco_sim` so it publishes its backend
+  identity. SDK callers use `SessionConfig(robot=..., backend=..., env_url=...)`.
+  Studio offers both backends under **连接机器人**. **运行评测集** starts the
+  selected task in a managed Docker container. Studio accepts episode URLs for
+  robot probes and robot launches only. Studio tool and team endpoints
+  move from `/api/benchmarks/{integration}/` to `/api/targets/{integration}/`.
+  The stop endpoint returns `stop_requested` when it signals the local worker.
+  Hardware operators confirm the physical stop before preparing another instance.
+  Existing run archives remain readable. Completed simulations now have a Studio
+  single camera area for the event timeline and saved recordings. The R1 Lite
+  simulator now uses the SDK pose-control interface, joint and gripper feedback,
+  and head and wrist RGB. MuJoCo captures `scene`, `left_wrist`, and `right_wrist`
+  by default. Hardware exposes the installed wrists configured in `[wrist_topics]`.
+  Hardware probe consumers read the per-camera `camera_shapes` map in place of
+  `scene_shape`. Use pose commands in the declared control frame for both backends.
+  Use `--pose-path-ik` to match hardware that enables the optional read-only IK check.
+  Studio history and
+  `evoab runs list` now include nested experiment directories under the runs root.
+  The Studio benchmark command preview uses
+  `env -u EVOAB_ENV_URL evoab run` to select managed Docker. Concurrent Studio
+  launches of the same robot service instance now return a conflict across
+  URL aliases. Studio API clients pass the probe's `episode_instance_id` alongside
+  `episode_id` when submitting a robot launch. A worker starts after Studio
+  persists its launch record.
+  Restart prepared robot services with this version to accept the run instruction
+  at finish. Clients check this capability before starting a robot run.
+  MuJoCo scores the final stack at finish and allows further motion
+  after a stable stack. A custom instruction keeps the native scene verdict as
+  evidence in both the service archive and the run record.
+
+- Every physical provider attempt, including retries, compaction, delegated work,
+  observation prompts, and post-session verification, writes to the run's
+  `llm_calls.jsonl`. CLI, Studio, and the SDK aggregate that ledger by model,
+  phase, source and role. Readers of `run_summary.usage` or
+  `verification_completed.usage` should use `RunResult.usage`.
+  Runs without this ledger report zero usage in the CLI, Studio, and SDK.
+  For archived runs with sealed totals, Direct attempts or Q0 responses, run
+  `python -m scripts.migrate_run_usage RUN_DIRECTORY` from a source checkout.
+  The importer reconciles available totals with existing attempts and leaves
+  unknown identities unattributed. Incompatible archive totals and damaged
+  records mark accounting as incomplete. Sequence summaries expose recording
+  and completeness flags for each episode and for the whole sequence.
+  Missing per-attempt attribution is shown as unknown. Older releases cannot
+  reconstruct new run totals from their sealed summaries after a downgrade.
+
+- Run records and replay show iteration, model, execution, and queue-wait
+  timing. A missing scheduler timestamp leaves the affected named-tool interval
+  unknown. Overall timing covers the observed intervals. Background tools use
+  scheduler events. Each repeated recipe writes
+  a separate sequence summary and updates the latest summary.
+
+- R1 Lite hardware workspace bounds are optional per arm. Keep a configured
+  arm's section to enforce its existing XYZ limits. Remove its entire
+  `[workspace.left]` or `[workspace.right]` section to omit that limit.
+
+- R1 Lite simulation and configured hardware sessions expose the read-only
+  `check_move_feasibility` tool. To enable it on hardware, add the calibrated
+  URDF and SDK frame links under `[kinematics]` in the hardware TOML and restart
+  the service. The pose path protocol now takes the measured `start` state in
+  place of `expected_state_version`. Upgrade the EvoAB client and the prepared
+  environment service together.
+
+### One runs directory
+
+`evoab run`, `evoab deploy env`, the verifier stub, `evoab doctor`, Studio and
+`evoab runs` all use the same root: `$EVOAB_RUNS_ROOT`, else `~/evoab-runs`.
+Before, `run` wrote to `./outputs` and `deploy env` to `./runs`, relative to the
+current directory, where Studio did not see them. `EVOAB_OUTPUT_DIR` is removed;
+set `EVOAB_RUNS_ROOT` instead. The SDK's `DeploymentConfig.output_dir` defaults
+to the same root. Move existing runs from `./outputs` or `./runs` into
+the configured root (`$EVOAB_RUNS_ROOT` or `~/evoab-runs`) to see them in Studio. `--output-dir` still picks another root
+for one run.
+
+- Installation uses uv: `uv venv -p 3.11` and `uv pip install -e '.[agent]'`.
+  The environment has no `pip`; install into it with `uv pip`.
+
+### No compatibility paths
+
+Old spellings and old record formats are no longer accepted; the replacements
+already existed.
+
+- CLI: the underscore aliases `--env_url`, `--sam3_url`, `--action_model_url`
+  and `--obs_pipeline` are removed; use the dashed flags. The hidden
+  `--deploy local` is removed. To start a managed environment, omit
+  `--env-url` and unset `EVOAB_ENV_URL`. If set, the variable selects a
+  prepared environment. Studio clears it for managed launches.
+- `evoab doctor` no longer reports `EVOAB_API_KEY`, `EVOAB_PROVIDER_URL` or
+  `EVOAB_ENV_URL`: models use presets, nothing reads a provider URL variable,
+  and the environment URL is a developer path.
+- Image records from before schema 2 or for a native interpreter get the same
+  "pull it again" error as any record from another EvoAB version
+  (`evoab images pull BENCHMARK`). Image cleanup reads a record's image only
+  from its container entry.
+- Studio team cards must carry `delegate_to`; a card without it is rejected
+  instead of delegating to every other card.
+- Direct-control traces read image paths as recorded (run-relative); runs
+  recorded with absolute paths before run-relative paths no longer resolve
+  their images. The run list no longer falls back to a run config's
+  `provider_url`.
+
+- Session verification can call a hosted multimodal model API through an EvoAB
+  preset for evidence-based verdicts and failure diagnosis.
+
+- Add an opt-in HTTP verifier stub for Session runs. The trajectory records
+  sampled camera paths, and the worker writes a placeholder verdict to
+  `result.json` before acknowledging completion.
+
+### Benchmarks by name, images as their own commands
+
+`--integration` becomes `--benchmark` everywhere (`run`, `deploy env`, `doctor`,
+`methods`, `runs launch`), and the SDK's `SessionConfig`, `ImageConfig` and
+`DeploymentConfig` take `benchmark=` (`integration_options` is now
+`benchmark_options`). `--runtime-profile` is removed: a task ID carries its
+suite (`--task libero_spatial/pick_up_...`, as `evoab benchmarks tasks` lists
+it), and a custom benchmark is named directly (`--benchmark NAME`). `evoab setup`
+is replaced by `evoab images pull | check | list | rm`; `pull` no longer
+downloads LIBERO-PRO's preview videos (`evoab benchmarks previews libero_pro`)
+and `check` is the former `--check-launch`. The SDK's `setup(SetupConfig(...))`
+is `pull_image(ImageConfig(...))`. Pulled images and records stay valid.
+`evoab benchmarks tasks BENCHMARK` first shows the benchmark's suites (task
+counts, step limits and what each tests, declared by the benchmark through
+`IntegrationSpec.suites`); `--suite NAME` and `--all` list task IDs.
+`evoab benchmarks list` shows each benchmark's task and suite count.
+
+**Migration:** `evoab setup --integration X [--runtime-profile S]` →
+`evoab images pull X`; `evoab run --integration X --runtime-profile S --task T` →
+`evoab run --benchmark X --task S/T`; custom: `--integration custom
+--runtime-profile NAME` → `--benchmark NAME`.
+
+### Only benchmarks with published images
+
+EvoAB now supports only benchmarks whose simulator image is published and
+pulled as is: LIBERO, LIBERO-PRO and CALVIN (AllenAI's images), plus `custom`
+with your own image. Removed, with all their code, assets, prompts, skills and
+scripts: RoboDojo, RoboTwin, LIBERO-Plus and MetaWorld (the shared LIBERO adapter
+moved into `envs/libero/`). Removed with them: the OpenPI, XPolicyLab and
+SmolVLA-MetaWorld actor backends, actor recipes and the `pi05` alias, the
+in-process Direct actor behind `actor_act` (use `act: [tools, action]`), the
+`robodojo` and `xpolicylab` extras, `inputs.calibration`,
+`inputs.task_supplements`, and the `--layout`, `--layout-id`, `--assets-dir` and
+`--camera-calibration` options. Observation profiles fall back to the shared
+snapshot profile for every environment.
+
+### Tools, code and action in any combination
+
+A role's `act` replaces `channel`: any non-empty set of `tools`, `code` and
+`action`. Acting only through `action` keeps the stateless one-request-per-chunk
+loop. Next to `tools` or `code`, the action chunk is a tool in the agent's
+session (`emit_eef_actions` and similar, returning the measured state and
+current images), and `code` adds `run_program` beside direct tool calls.
+
+- **Migration**: replace `channel: X` with `act: [X]` in your recipes. Run
+  records write `act` instead of `channel`.
+- **Methods**: the library is `tools`, `code` and `action` (formerly `agentic`,
+  `code_as_policy` and `direct_action`). `agent_policy`, `clean` and
+  `code_iterate` moved to `examples/recipes/` (`policy.yaml`, `clean.yaml`,
+  `code_iterate.yaml`); `tool_team` is removed (Studio agent cards start from
+  `tools`). The recipe field `paradigms` is removed.
+- Both modes keep the same tool schemas. The tools prompt is unchanged; the
+  code prompt uses the new `from evoab.agent.act.code import Robot` import.
+
+### Layered package layout
+
+`evoab/` is regrouped by layer: `agent/` (loop, `act/code`, `act/action`,
+`context`, `models`, `memory`, `team`), `recipe/`, `methods/`, `tools/`,
+`runtime/` (was `execution/`), `envs/` (was `integrations/`, plus `protocol/`,
+`observation/` and `docker/`), `servers/` (actor, perception and verifier), `records/`
+(artifacts, telemetry, events) and `apps/` (console, Studio, replay,
+workbench). There are no compatibility aliases; update imports such as
+`evoab.integrations.X` to `evoab.envs.X` and `evoab.services.environment` to
+`evoab.envs.protocol`.
+
+### Images no longer contain EvoAB's code
+
+Setup's local layer holds only EvoAB's runtime dependencies and the benchmark's
+`prepare` commands; every container mounts the host's `evoab` package read-only.
+Image tags derive from the recipe, base image, dependencies and pins
+(`evoab/<name>:env-<hash>`), and setup reuses an existing image, so code changes
+never require a rebuild. `--wheel` still bakes a pinned `evoab-runtime`. Runtime
+records move to schema 2: rerun `evoab setup --integration X` once for each
+prepared benchmark.
+
+Removed leftovers: the agent registry and agent protocol (one agent remains),
+the empty SFT export package and the `train_*` result fields.
+
+### Real robots removed
+
+EvoAB now targets simulated benchmarks in Docker only. Removed, with all their
+code: the ARX ONE and Piper-X integrations, their `arx_one`/`piper_x` extras,
+and the device protocol only they used (`/device-*` and `/interrupts` routes,
+`DeviceEpisodeInfo`, device steps and interrupts in the environment client and
+service). Tool schemas and prompts are unchanged for every simulated environment.
+
+- Removed the built-in `planner_direct` recipe. On RoboDojo, the planner can
+  call Direct through `actor_act` using the existing `agent_policy` recipe.
+  Standalone `direct_action` remains available.
+
+### One agent: the built-in agent over model presets
+
+EvoAB now runs every method on its built-in agent; models come from presets
+(`evoab models`). Removed, with all their code:
+
+- The Codex, Claude Code, OpenCode, Gemini CLI and Antigravity agent runtimes,
+  `--agent` and the runtime flags (`--agent-python`, `--opencode-*`,
+  `--gemini-*`, `--mcp-timeout-s`, `--claude-max-budget-usd`), the
+  `openai-codex` and `claude-agent-sdk` dependencies and the `antigravity` extra.
+- `evoab serve`, `evoab tools` and `evoab stop` (episodes exposed over MCP).
+- The Q0-Preview external evaluator (`q0_preview_upstream`).
+- The provider gateway those runtimes used (`--provider-url`,
+  `--provider-profile`, `--model-preset`, `--save-exchanges`, provider
+  timeouts and retries) and the context window policies that needed it
+  (`context.policy` sliding_window / observation_window). Recipes drop
+  `context`, `brain.agent` and `execution.parallel_tool_calls`.
+- The VLA chunk reviewer now uses a model preset: `--vla-review-model PRESET`
+  (default: the run's model) replaces `--vla-review-base-url`,
+  `--vla-review-adapter` and `--vla-review-api-key`.
+
+### Ideas from dimos: your own tools, MCP serving, replay
+
+- `@tool` (`from evoab import tool`): a decorated Python function is an agent
+  tool; the docstring is its description, type hints its arguments, and `robot`
+  calls the episode's other tools. Select a file with the `user_tools`
+  capability (every environment). Example: `examples/tools/lift.py` (#43).
+- `evoab serve` starts an episode and serves the recipe's tools over MCP until
+  `evoab stop`; `evoab tools list|call` call them by hand and any MCP client
+  (Claude Code, Cursor) can be the agent (#44). It replaces `evoab tui`, which is
+  removed with the Textual dependency and its file tools.
+- `evoab replay RUN…` replaces `evoab monitor --run-dir` (#45).
+
+### Benchmark environments run only in Docker
+
+Every benchmark environment now runs in a Docker container, like Harbor: an
+upstream image (or the user's own) plus EvoAB's service layer, started by the
+framework for each launch. Native runtimes (isolated venvs and adopted
+installations) are removed. Policy (VLA/WAM actor) and SAM3 services are no
+longer prepared or started by EvoAB: run them yourself and pass
+`--action-model-url` / `--sam3-url`, as is usual for model servers.
+
+- New container recipe for MetaWorld: a small CPU-only image with OSMesa
+  rendering, so the quickstart needs Docker but no GPU.
+- Custom benchmarks name a Docker image in their manifest (`image`, with
+  `python` now the interpreter inside it, `gpu`, and host directories in
+  `path`/`mounts`) instead of a host interpreter.
+- Removed benchmarks that only had native runtimes: RMBench, RoboLab, DexJoCo,
+  BEHAVIOR and IsaacLab Arena, with their actor profiles (`dexjoco_pick_bucket`,
+  `behavior_r1pro_pi05`, `arena_g1_gr00t`), the GR00T actor backend, prompts,
+  skills, examples and the `robolab` extra.
+- Removed the model-service lifecycle: `evoab setup --service actor|sam3`,
+  `evoab deploy actor|sam3`, `--profile`, `--checkpoint` and
+  `--checkpoint-sha256` on setup/deploy, the `service`, `profile` and checkpoint
+  fields of `SetupConfig`/`DeploymentConfig`, the actor and SAM3 deployment
+  modules and the SAM3 recipe. The clients (`ActorClient`, `PerceptionClient`),
+  actor contracts, environment bindings, the `hybrid` capability and scene
+  segmentation are unchanged, and `python -m evoab.services.actor.server` /
+  `python -m evoab.services.perception.server` remain for running those servers
+  yourself.
+- Removed options: `--container` (containers are the only runtime),
+  `--runtime-python`, `--native-root`, `--worker-python`, `--runtime-env` and
+  `setup --python`. Studio no longer shows native installations or a native
+  deploy button.
+- Deployment modules provide `image_data(args)` (run inside the image) or
+  `container_data(args, root, report)` (host side) instead of
+  `external_data`/`prepare`; `services.deployment.setup.Preparation` is now
+  `HostPreparation` (host-side sources and downloads only).
+
+**Migration.** Drop `--container` from scripts. Prepared container runtimes
+keep working (their cache paths and image identities are unchanged). Native
+runtimes and adopted installations are ignored; run `evoab setup --integration X`
+once to build the image. Start actor and SAM3 servers yourself (for example
+`python -m evoab.services.actor.server --config ACTOR.toml`) and pass their URLs.
+Custom benchmark manifests need an `image` (and `python` inside it). To run a
+removed integration, use a release that includes its adapter.
+
+### Plain recipes and a clearer command line
+
+- `evoab run` starts the benchmark's environment itself by default (`--deploy
+  local` is implied). `--env-url` still connects to a running environment but is
+  an internal and developer path and is no longer shown in help or the guide.
+- NaVILA (Go2 navigation) is removed: the integration, its actor backend and
+  profile, prompts, skills and examples.
+
+- `direct_policy` is renamed `direct_action` ("policy" means a VLA-style tool).
+  Use `--recipe direct_action`.
+- Recipe `parameters` (named shortcuts such as `--set horizon=3:10`) are removed.
+  Every built-in `method.yaml` now writes out its settings with a comment on
+  each; override any value by dotted path, read as YAML:
+  `--set 'roles.main.action.horizon=[16,32]'`. `evoab runs launch --set` and the
+  SDK's `recipe_overrides` take the same paths.
+- `evoab methods show` and `evoab methods graph` are removed; `evoab methods list`
+  prints where each `method.yaml` lives.
+- `evoab benchmarks list` shows benchmarks only (no real robots) with
+  integration, title and status (ready or not prepared).
+- `evoab benchmarks tasks` shows each task's capability dimension, its real
+  instruction and step limit read from the native task source (RoboDojo), and
+  which seeds and layouts can be chosen.
+
+### How the agent works is configured only in the recipe
+
+The recipe says how the agent works; the command line only selects the run
+(task and scene, where services run, which model, outputs).
+
+- New recipe section `inputs`: `depth`, `calibration` (applied by
+  `--deploy local`, checked against a connected environment's description) and
+  `task_supplements` (environments that publish them; RoboDojo).
+- New capability options: `scene` `segmentation` (SAM3 for `locate`) and
+  `hybrid` `binding` and `review` (the policy tool's environment binding and
+  chunk reviewer).
+- Studio's tool picker writes the narrowed recipe for the run.
+- Removed from `evoab run` and the SDK, with their replacements:
+
+  | Removed | Use |
+  |---|---|
+  | `--no-depth`, `--no-camera-calibration`, `--cameras` | `--set inputs.depth=false`, `--set inputs.calibration=false` (`deploy env` keeps the flags) |
+  | `--include-extra-task-requirements` | `--set inputs.task_supplements=true` |
+  | `--no-sam3` | nothing: SAM3 is off unless the recipe sets `scene` `segmentation: true` (then pass `--sam3-url`) |
+  | `--no-vla-review`, `--action-model-binding X` | `--set roles.<role>.capabilities.hybrid.options.review=false`, `….binding=X` |
+  | `--max-turns N` | `--set roles.<role>.max_turns=N` |
+  | `--visible-tools …` | narrow `roles.<role>.capabilities.<id>.tools` |
+  | `--model-parallel-tool-calls`, `--mcp-parallel-dispatch` | `execution.parallel_tool_calls` in the recipe; Codex always delivers calls one at a time to EvoAB's executor |
+  | `--codex-base-prompt`, `--codex-web-search` | nothing: every agent gets the assembled robot prompt and only the recipe's tools (Codex web search is off) |
+  | `--claude-effort` | `--reasoning-effort` (Claude Code accepts none, low, medium, high, max) |
+  | `--log-level`, `--telemetry debug` | `--debug` (`--telemetry off\|standard` stays) |
+  | `--tool-debug`, `--tools` | narrow capabilities in the recipe; the declared-but-unavailable tool catalog is removed |
+  | SDK `no_sam3`, `visible_tools`, `AgentConfig.max_turns`, `integration_options` `include_extra_task_requirements`, `vla_review`, `action_model_binding`, `tool_debug`, `tools`, `model_parallel_tool_calls`, `codex_*`, `mcp_parallel_dispatch`, `claude_effort`; `telemetry="debug"` | `recipe_overrides` with the paths above; `debug=True` |
+
+### RUA folded into the core
+
+- RUA (arXiv 2611.01560) is EvoAB's own harness, so it is no longer a separate
+  method or agent. The `rua` method was identical to `agentic` and is removed. Removed the `rua_upstream` external
+  evaluator, the `rua` agent adapter (`evoab/agents/rua/`), the `rua/` directory
+  and `AgentLaunch.tool_groups`, which only that adapter used. Use
+  `--recipe agentic` where `--recipe rua` was used; to run the original
+  uni-robot-agent package, install it on its own.
+
 ### Documentation
 
 - Documentation is now four files: `README.md`, `docs/guide.md` (install, models,

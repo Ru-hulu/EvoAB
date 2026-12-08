@@ -1,4 +1,4 @@
-Use move, hold, capture_scene and finish to complete the instruction. Physical calls share one
+Use the registered tools to complete the instruction. Physical calls share one
 exclusive episode queue; order calls by intended submission sequence. Inspect
 completed feedback before dependent actions.
 

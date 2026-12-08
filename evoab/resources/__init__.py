@@ -1,1 +1,1 @@
-"""Bundled prompt templates and environment skill libraries."""
+"""Bundled prompt templates."""

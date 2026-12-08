@@ -1,0 +1,11 @@
+# A baseline with compact tool results and an initial RGB observation.
+id: clean
+label: Clean baseline
+summary: Compact tool results and an initial RGB observation.
+roles:
+  main:
+    act: [tools]
+    style: compact
+    initial_observation: true
+loop: {entry: main}
+execution: {return_mode: immediate}

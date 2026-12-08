@@ -4,10 +4,10 @@ from __future__ import annotations
 from dataclasses import asdict
 from uuid import uuid4
 
-from evoab.artifacts.actor import ActorArchive
-from evoab.execution import current_execution_id
-from evoab.execution.correlation import current_call
-from evoab.services.environment.contracts import (
+from evoab.records.artifacts.actor import ActorArchive
+from evoab.runtime import current_execution_id
+from evoab.runtime.correlation import current_call, current_role, current_role_run
+from evoab.envs.protocol.contracts import (
     CaptureRequest,
     RequestRejected,
 )
@@ -39,8 +39,9 @@ class ActorRunner:
         default, maximum = actor_action_limits(binding)
         actions_per_chunk = default if actions_per_chunk is None else actions_per_chunk
         max_chunks = binding.capabilities.default_max_chunks if max_chunks is None else max_chunks
-        if type(actions_per_chunk) is not int or not 1 <= actions_per_chunk <= maximum:
-            raise RequestRejected(f"actions_per_chunk must be in 1..{maximum}")
+        minimum = binding.capabilities.min_actions
+        if type(actions_per_chunk) is not int or not minimum <= actions_per_chunk <= maximum:
+            raise RequestRejected(f"actions_per_chunk must be in {minimum}..{maximum}")
         if type(max_chunks) is not int or max_chunks < 1:
             raise RequestRejected("max_chunks must be a positive integer")
         constraints = {} if constraints is None else constraints
@@ -50,6 +51,8 @@ class ActorRunner:
                    "executed_actions": 0, "acknowledged_commands": 0, "execution_started": False,
                    "duration_s": 0., "stop_reason": "max_chunks", "execution_uncertain": False,
                    "error": None, "artifact_error": None}
+        if role := current_role.get():
+            summary["role"] = role
         archive = ActorArchive(episode.output, session_id, episode.storage_errors)
         stage = "actor"
         try:
@@ -57,9 +60,10 @@ class ActorRunner:
                 stage = "actor"
                 episode.require_active()
                 manifest = episode.env.capture(CaptureRequest(high_resolution=False))
-                inputs = ObservationInputs.capture(episode, manifest)
+                inputs = ObservationInputs.capture(episode, manifest, active_groups=active_groups)
                 paths = inputs.images
                 observation = binding.encode_observation(inputs, instruction)
+                episode.require_active()
                 prediction = self.actor.predict(observation)
                 proposal = binding.decode_prediction(prediction.prediction, manifest, paths, scope)
                 info = self.actor.info
@@ -110,8 +114,11 @@ class ActorRunner:
                           "prediction": prediction.prediction.model_dump(mode="json")}
                 archive.write_chunk(index, record, proposal=proposal)
                 stage = "reviewer"
-                decision = self.reviewer.decide(context=context, images=images, actions_per_chunk=actions_per_chunk,
-                    record=lambda attempt, evidence, index=index: archive.write_review(index, attempt, evidence))
+                decision = self.reviewer.decide(
+                    context=context, images=images, actions_per_chunk=actions_per_chunk,
+                    record=lambda attempt, evidence, index=index: archive.write_review(index, attempt, evidence),
+                    run_dir=episode.output, role=current_role.get() or "reviewer", role_run=current_role_run.get() or None,
+                )
                 stage = "actor"
                 record["decision"] = decision
                 archive.write_chunk(index, record)

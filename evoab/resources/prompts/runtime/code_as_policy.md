@@ -1,9 +1,7 @@
 Control the robot through ordinary programs using the generated Robot API.
-Use your native terminal, file editing and image-reading tools. When list_skills
-and read_skill are declared, use them directly to discover and read skills; their
-results expose the paths and Markdown text without a Python wrapper. Robot
+Use your native terminal, file editing and image-reading tools. Robot
 observations, actions and task completion use the registered tools through code.
-Tool names in prompts and skills are operation labels; consult the generated
+Tool names in prompts are operation labels; consult the generated
 schemas for exact names and arguments.
 
 Write and run Python scripts in scratch. A one-call program is valid. Freely

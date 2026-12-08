@@ -1,0 +1,733 @@
+"""Verify the tool-turn window at the HTTP boundary and through episode replay."""
+from __future__ import annotations
+
+import asyncio
+import json
+import tempfile
+import unittest
+from contextlib import ExitStack
+from pathlib import Path
+from unittest.mock import patch
+
+import httpx
+from nanobot.config.schema import Config
+from nanobot.providers.base import LLMProvider
+from nanobot.providers.openai_compat_provider import OpenAICompatProvider
+from openai import AsyncOpenAI
+
+from episode_stop import EpisodeWire, FINISH, MOVE
+from tool_composition import config
+from evoab import AgentConfig, Session
+from evoab.agent.context.tool_turn import (
+    format_robot_state_snapshot,
+    latest_located_objects,
+    latest_robot_state,
+    latest_tool_turn,
+)
+from evoab.apps.workbench.trace import build_trace
+from evoab.envs.protocol.client import EnvironmentClient
+from evoab.tools.scene.provider import tool_specs
+
+
+def tool_response(*calls):
+    items = [{"type": "function_call", "id": f"fc_{key}", "call_id": key,
+              "name": name, "arguments": json.dumps(args), "status": "completed"}
+             for key, (name, args) in calls]
+    events = [{"type": "response.output_item.done", "output_index": i, "item": item}
+              for i, item in enumerate(items)]
+    events.append({"type": "response.completed", "response": {
+        "id": f"resp_{calls[0][0]}", "status": "completed", "output": items,
+        "usage": {"input_tokens": 100, "output_tokens": 10, "total_tokens": 110}}})
+    return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                          content="".join(f"data: {json.dumps(event)}\n\n" for event in events))
+
+
+class ToolContextTests(unittest.TestCase):
+    def test_preserves_initial_reference_and_pending_recovery(self):
+        task = {"role": "user", "content": [{"type": "text", "text": "Return to this pose"},
+                                            {"type": "image_url", "image_url": {"url": "reference"}}]}
+        initial = [task]
+        correction = {"role": "user", "content": "Correct the tool arguments"}
+        self.assertEqual(latest_tool_turn(initial, [task, correction]), [task, correction])
+        action = {"role": "assistant", "tool_calls": [{"id": "latest"}], "content": "Check the pose"}
+        receipt = {"role": "tool", "tool_call_id": "latest", "content": "pose"}
+        old = {"role": "assistant", "tool_calls": [{"id": "previous"}]}
+        before = [task, old, {"role": "tool", "tool_call_id": "previous"}, action, receipt, correction]
+        self.assertEqual(latest_tool_turn(initial, before), [task, action, receipt, correction])
+        self.assertEqual(len(before), 6)
+
+    def test_robot_state_embodiments_monotonic_update_and_persistence(self):
+        task = {"role": "user", "content": "Pick up the mint green scissors by 10 cm."}
+        initial = [task]
+        # Absent before any state-bearing tool succeeds.
+        self.assertIsNone(latest_robot_state(initial))
+        self.assertEqual(latest_tool_turn(initial, initial), initial)
+
+        # Dual-arm X5 after move at step 12.
+        move_receipt = {
+            "role": "tool",
+            "tool_call_id": "c1",
+            "name": "move",
+            "content": json.dumps({
+                "call_ok": True,
+                "state": {
+                    "arms": {
+                        "left": {
+                            "control_pose": {"position": [-0.3, -0.2, 0.92], "quaternion": [0.707, 0.0, 0.0, 0.707]},
+                            "joints": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                            "gripper": 1.0,
+                            "gripper_command": 1.0,
+                            "metadata": {"gripper_opening_m": 0.08881, "T_world_from_root": [[1, 0, 0, 0]]},
+                        },
+                        "right": {
+                            "control_pose": {"position": [0.39, -0.02, 0.81], "quaternion": [0.64, -0.36, 0.44, 0.52]},
+                            "joints": [-0.2, 1.9, 1.4, -0.6, 0.0, 0.0],
+                            "gripper": 0.52,
+                            "gripper_command": 0.59,
+                            "metadata": {"gripper_opening_m": 0.04624},
+                        },
+                    },
+                    "native_steps": 12,
+                    "state_version": 12,
+                    "ended": False,
+                },
+            }) + "\n2 image(s) from this call are attached in the next user message.",
+        }
+        # Historical view_env_state(step=0) must NOT roll back state_version 12.
+        old_view_receipt = {
+            "role": "tool",
+            "tool_call_id": "c2",
+            "name": "view_env_state",
+            "content": json.dumps({
+                "call_ok": True,
+                "state": {
+                    "arms": {
+                        "left": {"control_pose": {"position": [-0.3, -0.2, 0.92], "quaternion": [0.707, 0, 0, 0.707]},
+                                 "joints": [0.0] * 6, "gripper": 1.0, "gripper_command": 1.0, "metadata": {}},
+                        "right": {"control_pose": {"position": [0.3, -0.2, 0.92], "quaternion": [0.707, 0, 0, 0.707]},
+                                  "joints": [0.0] * 6, "gripper": 1.0, "gripper_command": 1.0, "metadata": {}},
+                    },
+                    "native_steps": 0,
+                    "state_version": 0,
+                    "ended": False,
+                },
+            }),
+        }
+        # Non-state locate turn + failed tool call must keep the step-12 robot_state slot.
+        locate_call = {"role": "assistant", "tool_calls": [{"id": "c3"}]}
+        locate_receipt = {
+            "role": "tool",
+            "tool_call_id": "c3",
+            "name": "locate",
+            "content": json.dumps({"call_ok": True, "method": "pixels", "geometry": {"valid_count": 4}}),
+        }
+        failed_view = {
+            "role": "tool",
+            "tool_call_id": "c4",
+            "name": "view_env_state",
+            "content": json.dumps({"call_ok": False, "error": "Requested cameras must be distinct"}),
+        }
+        frames = {"left": "x5_grasp_site", "right": "x5_grasp_site"}
+        transcript = [
+            task,
+            {"role": "assistant", "tool_calls": [{"id": "c1"}]}, move_receipt,
+            {"role": "assistant", "tool_calls": [{"id": "c2"}]}, old_view_receipt,
+            locate_call, locate_receipt, failed_view,
+        ]
+        window = latest_tool_turn(initial, transcript, arm_control_frames=frames)
+        self.assertEqual(len(window), 5)
+        rs = json.loads(window[1]["content"])["robot_state"]
+        self.assertEqual(set(rs), {"initial_pose", "now_pose"})
+        init_pose, slot = rs["initial_pose"], rs["now_pose"]
+        self.assertNotIn("frame", init_pose)
+        self.assertEqual((init_pose["step"], init_pose["state_version"], init_pose["source"]), (0, 0, "view_env_state"))
+        self.assertNotIn("frame", slot)
+        self.assertEqual(slot["step"], 12)
+        self.assertEqual(slot["state_version"], 12)
+        self.assertEqual(slot["source"], "move")
+        self.assertNotIn("base", slot)
+        self.assertNotIn("torso", slot)
+        self.assertEqual(slot["arms"]["right"]["control_frame"], "x5_grasp_site")
+        self.assertEqual(slot["arms"]["right"]["pose"]["position_m"], [0.39, -0.02, 0.81])
+        self.assertEqual(slot["arms"]["right"]["gripper"]["opening_m"], 0.04624)
+        self.assertNotIn("T_world_from_root", slot["arms"]["left"])
+
+        # Delegated mid-episode role starts with Episode Step-0 initial_pose and live Step-12 now_pose.
+        step0 = format_robot_state_snapshot(
+            {
+                "arms": {"right": {"control_pose": {"position": [0.3, -0.2, 0.92], "quaternion": [1, 0, 0, 0]}, "joints": [0.0] * 6, "gripper": 1.0}},
+                "native_steps": 0, "state_version": 0,
+            },
+            arm_control_frames={"right": "x5_grasp_site"},
+            source="initial",
+        )
+        step12 = format_robot_state_snapshot(
+            {
+                "arms": {"right": {"control_pose": {"position": [0.39, -0.02, 0.81], "quaternion": [1, 0, 0, 0]}, "joints": [0.1] * 6, "gripper": 0.5}},
+                "native_steps": 12, "state_version": 12,
+            },
+            arm_control_frames={"right": "x5_grasp_site"},
+            source="delegation_start",
+        )
+        deleg_window = latest_tool_turn(initial, initial, initial_robot_state=step0, current_robot_state=step12)
+        deleg_rs = json.loads(deleg_window[1]["content"])["robot_state"]
+        self.assertEqual(deleg_rs["initial_pose"]["step"], 0)
+        self.assertEqual(deleg_rs["initial_pose"]["source"], "initial")
+        self.assertEqual(deleg_rs["now_pose"]["step"], 12)
+        self.assertEqual(deleg_rs["now_pose"]["source"], "delegation_start")
+
+        # Single-arm embodiment without joints or opening_m omits empty optional fields.
+        single_arm = [{
+            "role": "tool", "tool_call_id": "s1", "name": "view_env_state",
+            "content": json.dumps({
+                "call_ok": True,
+                "state": {
+                    "arms": {"arm": {
+                        "control_pose": {"position": [0.1, 0.2, 0.3], "quaternion": [1.0, 0.0, 0.0, 0.0]},
+                        "joints": [], "gripper": 0.8, "gripper_command": 0.8, "metadata": {},
+                    }},
+                    "native_steps": 3, "state_version": 3,
+                },
+            }),
+        }]
+        single_state = latest_robot_state(single_arm, arm_control_frames={"arm": "gripper_center"})["now_pose"]
+        self.assertEqual(list(single_state["arms"]), ["arm"])
+        self.assertNotIn("joints_rad", single_state["arms"]["arm"])
+        self.assertNotIn("opening_m", single_state["arms"]["arm"]["gripper"])
+        self.assertNotIn("base", single_state)
+        self.assertNotIn("torso", single_state)
+
+        # Mobile humanoid embodiment with base, torso, and live get_robot_status.
+        humanoid = [{
+            "role": "tool", "tool_call_id": "h1", "name": "get_robot_status",
+            "content": json.dumps({
+                "call_ok": True,
+                "measured_at": 123.45,
+                "arms": {
+                    "left": {
+                        "control_frame": "left_grasp_site",
+                        "control_pose": {"position": [-0.2, 0.3, 1.0], "quaternion": [1.0, 0.0, 0.0, 0.0]},
+                        "joint_angles_rad": {"j1": 0.1, "j2": -0.2},
+                        "gripper_opening": 0.9,
+                    },
+                },
+                "base": {"x_m": 0.5, "y_m": -0.1, "yaw_rad": 0.25},
+                "torso": {"lift_m": 0.15, "pitch_rad": 0.05, "yaw_rad": 0.0},
+            }),
+        }]
+        humanoid_state = latest_robot_state(humanoid)["now_pose"]
+        self.assertEqual(humanoid_state["source"], "get_robot_status")
+        self.assertEqual(humanoid_state["measured_at"], 123.45)
+        self.assertEqual(humanoid_state["arms"]["left"]["joints_rad"], [0.1, -0.2])
+        self.assertEqual(humanoid_state["base"], {"x_m": 0.5, "y_m": -0.1, "yaw_rad": 0.25})
+        self.assertEqual(humanoid_state["torso"], {"lift_m": 0.15, "pitch_rad": 0.05, "yaw_rad": 0.0})
+
+    def test_located_objects_add_update_anti_rollback_and_schema(self):
+        # Schema requires target when segmentation is unavailable and keeps it optional when segment is enabled.
+        pixels_only = next(s for s in tool_specs(["head"], segmentation_enabled=False) if s.name == "locate")
+        self.assertIn("target", pixels_only.input_schema["properties"])
+        self.assertIn("target", pixels_only.input_schema["required"])
+        with_seg = next(s for s in tool_specs(["head"], segmentation_enabled=True) if s.name == "locate")
+        self.assertIn("target", with_seg.input_schema["properties"])
+        self.assertNotIn("target", with_seg.input_schema["required"])
+
+        task = {"role": "user", "content": "Pick up the mint green scissors by 10 cm."}
+        self.assertEqual(latest_located_objects([task]), {})
+
+        # First locate adds object A ("mint green scissors").
+        first_scissors = {
+            "role": "tool", "tool_call_id": "l1", "name": "locate",
+            "content": json.dumps({
+                "call_ok": True, "method": "pixels", "camera": "right_wrist",
+                "target": "Mint Green Scissors", "snapshot_id": "snap-0", "state_version": 0,
+                "geometry": {
+                    "valid_count": 2,
+                    "points_xyz": [[0.39, -0.05, 0.777], [0.396, -0.018, 0.775]],
+                    "median_xyz": [0.393, -0.034, 0.776],
+                    "bounds_xyz": {"low": [0.39, -0.05, 0.775], "high": [0.396, -0.018, 0.777]},
+                    "z_percentiles": {"low": 0.775, "median": 0.776, "high": 0.777},
+                },
+            }) + "\n1 image(s) from this call are attached in the next user message.",
+        }
+        # Locate object B ("baseball") via triangulate.
+        baseball = {
+            "role": "tool", "tool_call_id": "l2", "name": "locate",
+            "content": json.dumps({
+                "call_ok": True, "method": "triangulate",
+                "target": "baseball", "snapshot_id": "snap-0", "state_version": 0,
+                "observations": [{"camera": "head", "pixel": [10, 20]}, {"camera": "right_wrist", "pixel": [30, 40]}],
+                "geometry": {"valid": True, "point_xyz": [0.15, 0.02, 0.80]},
+            }),
+        }
+        # Second locate for object A at step 12 updates A in place (case/spacing normalized).
+        updated_scissors = {
+            "role": "tool", "tool_call_id": "l3", "name": "locate",
+            "content": json.dumps({
+                "call_ok": True, "method": "pixels", "camera": "right_wrist",
+                "target": "  mint   green scissors ", "snapshot_id": "snap-12", "state_version": 12,
+                "geometry": {
+                    "valid_count": 1,
+                    "points_xyz": [[0.394, -0.021, 0.875]],
+                    "median_xyz": [0.394, -0.021, 0.875],
+                },
+            }),
+        }
+        # Stale step-0 re-locate for A and unmatched segment must NOT overwrite step-12 A.
+        stale_scissors = {
+            "role": "tool", "tool_call_id": "l4", "name": "locate",
+            "content": json.dumps({
+                "call_ok": True, "method": "pixels", "camera": "head",
+                "target": "mint green scissors", "snapshot_id": "snap-0", "state_version": 0,
+                "geometry": {"valid_count": 1, "points_xyz": [[0.0, 0.0, 0.0]], "median_xyz": [0.0, 0.0, 0.0]},
+            }),
+        }
+        unmatched_scissors = {
+            "role": "tool", "tool_call_id": "l5", "name": "locate",
+            "content": json.dumps({
+                "call_ok": True, "method": "segment", "camera": "head",
+                "target": "mint green scissors", "snapshot_id": "snap-15", "state_version": 15,
+                "found": False, "score": 0.05, "reason": "below_threshold",
+            }),
+        }
+        # 2D-only segment adds object C ("tabletop") using prompt fallback when target omitted.
+        segment_2d = {
+            "role": "tool", "tool_call_id": "l6", "name": "locate",
+            "content": json.dumps({
+                "call_ok": True, "method": "segment", "camera": "head",
+                "prompt": "red cap", "snapshot_id": "snap-12", "state_version": 12,
+                "found": True, "score": 0.91, "box": [10, 20, 80, 90],
+            }),
+        }
+        # Move turn verifies robot_state + located_objects coexist in the single maintained slot.
+        move_receipt = {
+            "role": "tool", "tool_call_id": "m1", "name": "move",
+            "content": json.dumps({
+                "call_ok": True,
+                "state": {
+                    "arms": {"arm": {
+                        "control_pose": {"position": [0.39, -0.02, 0.81], "quaternion": [1.0, 0.0, 0.0, 0.0]},
+                        "joints": [0.1, 0.2], "gripper": 0.5, "gripper_command": 0.5, "metadata": {},
+                    }},
+                    "native_steps": 12, "state_version": 12,
+                },
+            }),
+        }
+        transcript = [
+            task,
+            {"role": "assistant", "tool_calls": [{"id": "l1"}]}, first_scissors,
+            {"role": "assistant", "tool_calls": [{"id": "l2"}]}, baseball,
+            {"role": "assistant", "tool_calls": [{"id": "l3"}]}, updated_scissors,
+            {"role": "assistant", "tool_calls": [{"id": "l4"}]}, stale_scissors,
+            {"role": "assistant", "tool_calls": [{"id": "l5"}]}, unmatched_scissors,
+            {"role": "assistant", "tool_calls": [{"id": "l6"}]}, segment_2d,
+            {"role": "assistant", "tool_calls": [{"id": "m1"}]}, move_receipt,
+        ]
+        window = latest_tool_turn([task], transcript, arm_control_frames={"arm": "gripper_center"})
+        maintained = json.loads(window[1]["content"])
+        self.assertIn("robot_state", maintained)
+        self.assertIn("located_objects", maintained)
+        objs = maintained["located_objects"]
+        self.assertEqual(set(objs), {"mint green scissors", "baseball", "red cap"})
+        # Object A was updated in place to step 12, unaffected by stale step-0 or unmatched segment.
+        self.assertEqual(objs["mint green scissors"]["state_version"], 12)
+        self.assertEqual(objs["mint green scissors"]["position_m"], [0.394, -0.021, 0.875])
+        # Object B preserved intact.
+        self.assertEqual(objs["baseball"]["method"], "triangulate")
+        self.assertEqual(objs["baseball"]["cameras"], ["head", "right_wrist"])
+        self.assertEqual(objs["baseball"]["position_m"], [0.15, 0.02, 0.80])
+        # Object C (2D-only segment) preserved with image frame.
+        self.assertEqual(objs["red cap"]["frame"], "image")
+        self.assertEqual(objs["red cap"]["box_xyxy"], [10, 20, 80, 90])
+
+        # Unversioned locate payload must NEVER overwrite an already-versioned key.
+        unversioned = {
+            "role": "tool", "tool_call_id": "l7", "name": "locate",
+            "content": json.dumps({
+                "call_ok": True, "method": "pixels", "camera": "head",
+                "target": "mint green scissors", "snapshot_id": "snap-old",
+                "geometry": {"valid_count": 1, "points_xyz": [[9.0, 9.0, 9.0]], "median_xyz": [9.0, 9.0, 9.0]},
+            }),
+        }
+        objs_guarded = latest_located_objects([*transcript, unversioned])
+        self.assertEqual(objs_guarded["mint green scissors"]["state_version"], 12)
+        self.assertEqual(objs_guarded["mint green scissors"]["position_m"], [0.394, -0.021, 0.875])
+
+    def test_compact_result_view_and_mixed_get_robot_status_anti_rollback(self):
+        from types import SimpleNamespace
+        from evoab.envs.protocol.contracts import EnvironmentState, StateMeasurement
+        from evoab.tools.clean import result_view
+        from evoab.tools.scene.provider import SceneTools
+        from tool_composition import Environment
+
+        raw_v5 = {
+            "call_ok": True, "state_version": 5, "image_state_version": 5, "captured_at": 10.0,
+            "observation_path": "/tmp/obs5.json",
+            "camera_calibration": {"front": {"image_size": [64, 64], "image_path": "/tmp/f5.png"}},
+            "state": {
+                "arms": {"right": {
+                    "control_pose": {"position": [0.35, -0.05, 0.85], "quaternion": [1.0, 0.0, 0.0, 0.0]},
+                    "joints": [0.1, 0.2, 0.3], "gripper": 0.6, "gripper_command": 0.5,
+                    "metadata": {"gripper_opening_m": 0.052},
+                }},
+                "native_steps": 5, "state_version": 5,
+            },
+        }
+        raw_v0 = {
+            "call_ok": True, "state_version": 0, "image_state_version": 0, "captured_at": 1.0,
+            "observation_path": "/tmp/obs0.json",
+            "camera_calibration": {"front": {"image_size": [64, 64], "image_path": "/tmp/f0.png"}},
+            "state": {
+                "arms": {"right": {
+                    "control_pose": {"position": [0.0, 0.0, 0.0], "quaternion": [1.0, 0.0, 0.0, 0.0]},
+                    "joints": [0.0, 0.0, 0.0], "gripper": 1.0, "gripper_command": 1.0,
+                    "metadata": {"gripper_opening_m": 0.088},
+                }},
+                "native_steps": 0, "state_version": 0,
+            },
+        }
+        compact_v5, compact_v0 = result_view(raw_v5), result_view(raw_v0)
+        rs = latest_robot_state(
+            [
+                {"role": "tool", "tool_call_id": "m5", "name": "move", "content": json.dumps(compact_v5)},
+                {"role": "tool", "tool_call_id": "v0", "name": "view_env_state", "content": json.dumps(compact_v0)},
+            ],
+            arm_control_frames={"right": "base_link"},
+        )
+        state = rs["now_pose"]
+        self.assertEqual(rs["initial_pose"]["state_version"], 0)
+        self.assertNotIn("frame", state)
+        self.assertEqual(state["state_version"], 5)
+        self.assertEqual(state["arms"]["right"]["control_frame"], "base_link")
+        self.assertEqual(state["arms"]["right"]["pose"]["position_m"], [0.35, -0.05, 0.85])
+        self.assertEqual(state["arms"]["right"]["pose"]["rpy_rad"], [0.0, 0.0, 0.0])
+        self.assertEqual(state["arms"]["right"]["gripper"]["opening_m"], 0.052)
+
+        fixture = Environment("libero")
+        initial_state = EnvironmentState.model_validate({**fixture.initial["state"], "state_version": 9, "native_steps": 9})
+        measurement = StateMeasurement(state=initial_state, measured_at=200.5)
+        episode = SimpleNamespace(
+            description=fixture.info,
+            env=SimpleNamespace(measure_state=lambda: measurement),
+            artifact_mirror=None, robot_resources=lambda: {},
+            invoke=lambda name, handler, kwargs: handler(**kwargs),
+        )
+        status_out = SceneTools(episode).get_robot_status()
+        self.assertEqual(status_out.extra["state_version"], 9)
+        self.assertEqual(status_out.extra["step"], 9)
+
+        old_view = {
+            "role": "tool", "tool_call_id": "v0", "name": "view_env_state",
+            "content": json.dumps({
+                "call_ok": True,
+                "state": {
+                    "arms": {"arm": {"control_pose": {"position": [0, 0, 0], "quaternion": [1, 0, 0, 0]}, "joints": [0.0]}},
+                    "native_steps": 0, "state_version": 0,
+                },
+            }),
+        }
+        status_msg = {"role": "tool", "tool_call_id": "s9", "name": "get_robot_status", "content": status_out.model_json()}
+        merged = latest_robot_state([status_msg, old_view])["now_pose"]
+        self.assertEqual(merged["state_version"], 9)
+        self.assertEqual(merged["source"], "get_robot_status")
+
+        older_status = {
+            "role": "tool", "tool_call_id": "s9_old", "name": "get_robot_status",
+            "content": json.dumps({**status_out.extra, "call_ok": True, "measured_at": 150.0}),
+        }
+        self.assertEqual(latest_robot_state([status_msg, older_status])["now_pose"]["measured_at"], 200.5)
+
+        legacy_status = {
+            "role": "tool", "tool_call_id": "s_legacy", "name": "get_robot_status",
+            "content": json.dumps({
+                "call_ok": True, "measured_at": 300.0,
+                "arms": {"arm": {"control_pose": {"position": [0.4, 0.1, 0.9], "quaternion": [1, 0, 0, 0]}}},
+            }),
+        }
+        merged_legacy = latest_robot_state([legacy_status, old_view])["now_pose"]
+        self.assertEqual(merged_legacy["source"], "get_robot_status")
+        self.assertEqual(merged_legacy["measured_at"], 300.0)
+
+    def test_locate_tool_echoes_target_into_located_objects(self):
+        import io
+        from types import SimpleNamespace
+        import numpy as np
+        from PIL import Image
+        from evoab.envs.protocol.contracts import CameraDescription, EnvironmentDescription, RequestRejected
+        from evoab.records.artifacts.mirror import RemoteArtifactMirror
+        from evoab.records.artifacts.store import ArtifactStore
+        from evoab.tools.scene.perception import locate as run_locate
+
+        store = ArtifactStore(root=None)
+        self.addCleanup(store.close)
+        png = io.BytesIO()
+        Image.new("RGB", (4, 4), color=(10, 200, 120)).save(png, format="PNG")
+        rgb_ref = store.put_bytes(png.getvalue(), "image/png")
+        depth_buf = io.BytesIO()
+        np.save(depth_buf, np.full((4, 4), 0.5, dtype=np.float32))
+        depth_ref = store.put_bytes(depth_buf.getvalue(), "application/x-npy")
+        cam_entry = {
+            "rgb": rgb_ref,
+            "depth_m": depth_ref,
+            "intrinsic_K": [[100.0, 0.0, 2.0], [0.0, 100.0, 2.0], [0.0, 0.0, 1.0]],
+            "T_world_from_optical": np.eye(4).tolist(),
+            "calibration": {"status": "valid"},
+        }
+        manifest = {
+            "snapshot_id": "snap-e2e",
+            "state_version": 7,
+            "cameras": {"head": cam_entry, "wrist": cam_entry},
+        }
+        env_client = SimpleNamespace(
+            snapshot=lambda sid: manifest,
+            artifact_bytes=lambda aid: store.read_bytes(aid),
+        )
+        desc = SimpleNamespace(
+            environment=EnvironmentDescription(
+                arms=[{"name": "arm", "control_frame": "grasp_site", "grasp_site_description": "tip", "rotation_radius_m": 0.0}],
+                cameras=[
+                    CameraDescription(name="head", has_depth=True, has_calibration=True),
+                    CameraDescription(name="wrist", has_depth=True, has_calibration=True),
+                ],
+                control_frequency_hz=20, max_episode_steps=10,
+            ),
+        )
+        episode = SimpleNamespace(
+            description=desc,
+            env=env_client,
+            artifacts=store,
+            artifact_mirror=RemoteArtifactMirror(env_client, store),
+        )
+        fake_perception = SimpleNamespace()
+        # Even with segmentation enabled, pixels and triangulate require target.
+        with self.assertRaises(RequestRejected):
+            run_locate(episode, perception=fake_perception, method="pixels", snapshot_id="snap-e2e",
+                       camera="head", points=[[2, 2]])
+        with self.assertRaises(RequestRejected):
+            run_locate(episode, perception=fake_perception, method="triangulate", snapshot_id="snap-e2e",
+                       observations=[{"camera": "head", "pixel": [2, 2]}, {"camera": "wrist", "pixel": [2, 2]}])
+        out = run_locate(
+            episode, perception=fake_perception, method="pixels", snapshot_id="snap-e2e",
+            camera="head", target="mint green scissors", points=[[2, 2]],
+        )
+        self.assertEqual(out.extra["target"], "mint green scissors")
+        tool_msg = {"role": "tool", "tool_call_id": "e2e", "name": "locate", "content": out.model_json()}
+        objs = latest_located_objects([tool_msg])
+        self.assertEqual(list(objs), ["mint green scissors"])
+        self.assertEqual(objs["mint green scissors"]["state_version"], 7)
+        self.assertEqual(objs["mint green scissors"]["position_m"], [0.0, 0.0, 0.5])
+
+    def test_wire_maintained_slots_persist_across_multiple_compacted_turns(self):
+        import io
+        import numpy as np
+        from PIL import Image
+
+        cfg = Config.model_validate({
+            "providers": {"wire": {"api_key": "fixture", "api_base": "http://fixture.invalid/v1",
+                                   "api": {"supported_apis": ["responses"], "preferred_api": "responses"}}},
+            "model_presets": {"fixture": {"model": "fixture", "provider": "wire", "max_tokens": 512}}})
+        replies = iter((
+            tool_response(("cap0", ("capture_scene", {}))),
+            tool_response(("loc_a", ("locate", {"method": "pixels", "snapshot_id": "0", "camera": "front",
+                                                "target": "object a", "points": [[2, 2]]}))),
+            tool_response(("mv1", MOVE)),
+            tool_response(("mv2", MOVE)),
+            tool_response(("bad1", ("move", {"max_steps": "invalid"}))),
+            tool_response(("bad2", ("move", {"max_steps": "invalid"}))),
+            tool_response(("end", FINISH)),
+        ))
+        sent = []
+
+        async def respond(request):
+            sent.append(json.loads(request.content))
+            return next(replies)
+
+        with ExitStack() as stack:
+            root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            wire = EpisodeWire()
+            stack.callback(wire.artifacts.close)
+            wire.info.environment.cameras[0].has_calibration = True
+            wire.info.environment.cameras[0].has_depth = True
+            depth_buf = io.BytesIO()
+            np.save(depth_buf, np.full((8, 8), 0.5, dtype=np.float32))
+            depth_ref = wire.artifacts.put_bytes(depth_buf.getvalue(), "application/x-npy")
+            wire.initial["cameras"]["front"].update(
+                depth_m=depth_ref,
+                intrinsic_K=[[100.0, 0.0, 4.0], [0.0, 100.0, 4.0], [0.0, 0.0, 1.0]],
+                T_world_from_optical=np.eye(4).tolist(),
+                calibration={"status": "valid"},
+            )
+            wire.initial["manifest"] = wire.artifacts.put_json(wire.initial)
+
+            def wire_request(method, path, body=None, **kwargs):
+                if path == "snapshots/0":
+                    return json.dumps(wire.initial).encode()
+                return wire.request(method, path, body=body, **kwargs)
+
+            sdk = AsyncOpenAI(api_key="fixture", base_url="http://fixture.invalid/v1", max_retries=0,
+                              http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+            stack.callback(lambda: asyncio.run(sdk.close()))
+            stack.enter_context(patch.object(EnvironmentClient, "_request", side_effect=wire_request))
+            stack.enter_context(patch("evoab.agent.models.catalog.presets", return_value=[{"name": "fixture"}]))
+            stack.enter_context(patch("evoab.agent.models.catalog.load_config", return_value=cfg))
+            stack.enter_context(patch("nanobot.llm_usage.service.record_llm_call"))
+            stack.enter_context(patch.object(OpenAICompatProvider, "_ensure_client", return_value=sdk))
+            stack.enter_context(patch.object(LLMProvider, "_CHAT_RETRY_DELAYS", (0,)))
+            session = Session(config(agent=AgentConfig(model="fixture"), output_dir=root, telemetry="off"))
+            stack.callback(session.close)
+            run = session.start().run_agent()
+            self.assertEqual(run.record["stop_reason"], "completion_claimed")
+            self.assertEqual(len(sent), 7)
+
+            def maintained_slots(body):
+                found = []
+                for item in body["input"]:
+                    content = item.get("content")
+                    blocks = [content] if isinstance(content, str) else [
+                        b.get("text") for b in content if isinstance(b, dict)
+                    ] if isinstance(content, list) else []
+                    for text in blocks:
+                        if isinstance(text, str) and (text.startswith('{"robot_state":') or text.startswith('{"located_objects":')):
+                            found.append(json.loads(text))
+                return found
+
+            # Every request after R2 (even 5 turns after locate and 2 consecutive failed moves!)
+            # must carry exactly ONE maintained block with both robot_state AND located_objects["object a"].
+            for idx in range(2, 7):
+                slots = maintained_slots(sent[idx])
+                self.assertEqual(len(slots), 1, f"request {idx + 1} expected 1 maintained slot, got {len(slots)}")
+                self.assertIn("robot_state", slots[0])
+                self.assertIn("object a", slots[0].get("located_objects", {}))
+            # Final request (after 2 moves + 2 consecutive failed moves) still has Step-0 initial_pose, step=2 now_pose, and object a.
+            final_slot = maintained_slots(sent[6])[0]
+            self.assertEqual(final_slot["robot_state"]["initial_pose"]["state_version"], 0)
+            self.assertEqual(final_slot["robot_state"]["initial_pose"]["source"], "initial")
+            self.assertEqual(final_slot["robot_state"]["now_pose"]["state_version"], 2)
+            self.assertEqual(final_slot["located_objects"]["object a"]["position_m"], [-0.01, -0.01, 0.5])
+
+    def test_wire_retry_multi_tool_images_and_replay(self):
+        cfg = Config.model_validate({
+            "providers": {"wire": {"api_key": "fixture", "api_base": "http://fixture.invalid/v1",
+                                   "api": {"supported_apis": ["responses"], "preferred_api": "responses"}}},
+            "model_presets": {"fixture": {"model": "fixture", "provider": "wire", "max_tokens": 512}}})
+        capture = ("capture_scene", {})
+        replies = iter((tool_response(("first", MOVE)), httpx.ReadTimeout("fixture timeout"),
+                        tool_response(("left", capture), ("right", capture)),
+                        tool_response(("bad", ("move", {"max_steps": "invalid"}))), tool_response(("end", FINISH))))
+        sent = []
+
+        async def respond(request):
+            self.assertEqual(request.url.path, "/v1/responses")
+            sent.append(json.loads(request.content))
+            reply = next(replies)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        with ExitStack() as stack:
+            root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            wire = EpisodeWire()
+            stack.callback(wire.artifacts.close)
+            sdk = AsyncOpenAI(api_key="fixture", base_url="http://fixture.invalid/v1", max_retries=0,
+                              http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+            stack.callback(lambda: asyncio.run(sdk.close()))
+            stack.enter_context(patch.object(EnvironmentClient, "_request", side_effect=wire.request))
+            stack.enter_context(patch("evoab.agent.models.catalog.presets", return_value=[{"name": "fixture"}]))
+            stack.enter_context(patch("evoab.agent.models.catalog.load_config", return_value=cfg))
+            stack.enter_context(patch("nanobot.llm_usage.service.record_llm_call"))
+            stack.enter_context(patch.object(OpenAICompatProvider, "_ensure_client", return_value=sdk))
+            stack.enter_context(patch.object(LLMProvider, "_CHAT_RETRY_DELAYS", (0,)))
+            session = Session(config(agent=AgentConfig(model="fixture"), output_dir=root, telemetry="off"))
+            stack.callback(session.close)
+            run = session.start().run_agent()
+
+            self.assertEqual((len(wire.steps), len(wire.finishes), run.record["stop_reason"]),
+                             (1, 1, "completion_claimed"))
+            self.assertEqual(len(sent), 5)
+            first, timeout, retry, batch, last = sent
+            self.assertEqual(timeout, retry)
+
+            def robot_states(body):
+                found = []
+                for item in body["input"]:
+                    content = item.get("content")
+                    if isinstance(content, str) and content.startswith('{"robot_state":'):
+                        found.append(json.loads(content)["robot_state"])
+                    elif isinstance(content, list):
+                        for block in content:
+                            text = block.get("text")
+                            if isinstance(text, str) and text.startswith('{"robot_state":'):
+                                found.append(json.loads(text)["robot_state"])
+                return found
+
+            # Initial request has no legacy Initial measured state, and ALREADY carries required robot_state (initial_pose + now_pose at Step 0).
+            self.assertNotIn("Initial measured state:", json.dumps(first))
+            self.assertEqual(len(robot_states(first)), 1)
+            self.assertEqual(set(robot_states(first)[0]), {"initial_pose", "now_pose"})
+            self.assertEqual(robot_states(first)[0]["initial_pose"]["source"], "initial")
+            self.assertEqual(robot_states(first)[0]["initial_pose"]["state_version"], 0)
+            self.assertEqual(robot_states(first)[0]["now_pose"]["state_version"], 0)
+            # After move, retry matches byte-for-byte, keeps Step-0 initial_pose, and updates now_pose to step 1.
+            self.assertEqual(len(robot_states(retry)), 1)
+            self.assertEqual(robot_states(retry)[0]["initial_pose"]["state_version"], 0)
+            self.assertEqual(robot_states(retry)[0]["initial_pose"]["source"], "initial")
+            self.assertEqual(robot_states(retry)[0]["now_pose"]["source"], "move")
+            self.assertEqual(robot_states(retry)[0]["now_pose"]["state_version"], 1)
+            self.assertIn("control_frame", robot_states(retry)[0]["now_pose"]["arms"]["arm"])
+            # After capture_scene batch, now_pose updates in place (still single slot, initial_pose pinned).
+            self.assertEqual(len(robot_states(batch)), 1)
+            self.assertEqual(robot_states(batch)[0]["initial_pose"]["source"], "initial")
+            self.assertEqual(robot_states(batch)[0]["now_pose"]["source"], "capture_scene")
+            self.assertEqual(robot_states(batch)[0]["now_pose"]["state_version"], 1)
+            # After failed move, previous valid robot_state (initial_pose + now_pose) is preserved.
+            self.assertEqual(robot_states(last), robot_states(batch))
+
+            for body, expected_ids in zip(sent, ([], ["first"], ["first"], ["left", "right"], ["bad"]), strict=True):
+                self.assertNotIn("previous_response_id", body)
+                self.assertEqual({k: v for k, v in body.items() if k != "input"},
+                                 {k: v for k, v in first.items() if k != "input"})
+                for item_type in ("function_call", "function_call_output"):
+                    self.assertEqual([i["call_id"] for i in body["input"] if i.get("type") == item_type], expected_ids)
+
+            def images(body):
+                return [block for item in body["input"] if isinstance(item.get("content"), list)
+                        for block in item["content"] if block.get("type") == "input_image"]
+
+            self.assertEqual(len(images(batch)), len(images(first)) + 2)
+            self.assertEqual(images(last), images(first))
+            trace = build_trace(run.session_dir)
+            self.assertEqual(len(trace["rounds"]), 4)
+            self.assertEqual([c["name"] for c in trace["calls"]], ["move", "capture_scene", "capture_scene", "move", "finish"])
+            rows = [json.loads(line) for line in (run.session_dir / "agent/rounds.jsonl").read_text().splitlines()]
+            self.assertEqual([len(row["tool_calls"]) for row in rows], [1, 2, 1, 1])
+
+    def test_encode_model_image_transcodes_opaque_png_and_preserves_resolution(self):
+        import io
+        import numpy as np
+        from PIL import Image
+        from evoab.agent.calls import ImageInbox, encode_model_image
+        from evoab.tools.toolkit import ImageAttachment
+
+        rng = np.random.default_rng(7)
+        rgb_buf = io.BytesIO()
+        Image.fromarray(rng.integers(0, 255, (128, 128, 3), dtype=np.uint8)).save(rgb_buf, format="PNG")
+        enc, mime = encode_model_image(rgb_buf.getvalue(), "image/png")
+        self.assertEqual(mime, "image/jpeg")
+        self.assertLess(len(enc), len(rgb_buf.getvalue()))
+        with Image.open(io.BytesIO(enc)) as decoded:
+            self.assertEqual(decoded.size, (128, 128))
+
+        rgba_buf = io.BytesIO()
+        Image.new("RGBA", (16, 16), (10, 20, 30, 128)).save(rgba_buf, format="PNG")
+        rgba_out, rgba_mime = encode_model_image(rgba_buf.getvalue(), "image/png")
+        self.assertEqual((rgba_out, rgba_mime), (rgba_buf.getvalue(), "image/png"))
+
+        inbox = ImageInbox()
+        inbox.add("capture_scene", [ImageAttachment(rgb_buf.getvalue(), mime_type="image/png", name="head")])
+        drained = asyncio.run(inbox.drain())
+        urls = [b["image_url"]["url"] for b in drained[0]["content"] if b.get("type") == "image_url"]
+        self.assertEqual(len(urls), 1)
+        self.assertTrue(urls[0].startswith("data:image/jpeg;base64,"))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -21,6 +21,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
+from evoab.records import default_runs_root
+
 STATUSES = frozenset({"ok", "warn", "fail", "skip"})
 MINIMUM_PYTHON = (3, 11)
 PACKAGE_NAMES = ("evoab", "evoab-runtime")
@@ -37,46 +39,12 @@ REQUIRED_MODULES = (
     ("PIL", "pillow"),
 )
 
-# Base dependencies in pyproject.toml; each pins one planner backend.
-AGENT_SDKS = (
-    ("openai-codex", "Codex"),
-    ("claude-agent-sdk", "Claude Code"),
-)
-
-# Optional managed-backend executables; never executed unless requested.
-BACKEND_BINARIES = ("opencode", "gemini")
 
 KNOWN_INTEGRATIONS = (
-    "robodojo",
-    "robolab",
-    "robotwin",
     "libero",
-    "libero_plus",
     "libero_pro",
+    "calvin",
 )
-
-# (variable, hint). Presence is reported; values are never read.
-# Every listed setting is optional for an offline installation, so an unset
-# variable is a warning rather than a failure.
-ENVIRONMENT_VARIABLES = (
-    (
-        "EVOAB_API_KEY",
-        "Set it before running an episode; doctor reports presence only and never reads the value.",
-    ),
-    (
-        "EVOAB_PROVIDER_URL",
-        "Set it, or pass --provider-url when a gateway provider profile is selected.",
-    ),
-    (
-        "EVOAB_ENV_URL",
-        "Set it, or pass --env-url/--deploy local for each run.",
-    ),
-    (
-        "EVOAB_SKILLS_DIR",
-        "Optional: set it to a complete external skills library to replace packaged skills.",
-    ),
-)
-
 
 @dataclass(frozen=True)
 class Check:
@@ -145,9 +113,6 @@ def _which(name: str) -> str | None:
 def _access(path: Path, mode: int) -> bool:
     return os.access(path, mode)
 
-
-def _packaged_skills_root() -> Path:
-    return Path(__file__).resolve().parent / "resources" / "skills"
 
 
 def _package_version() -> str:
@@ -289,88 +254,8 @@ def check_required_dependencies() -> list[Check]:
     ]
 
 
-def check_agent_sdks() -> list[Check]:
-    checks = []
-    for distribution, backend in AGENT_SDKS:
-        try:
-            version = _distribution_version(distribution)
-        except importlib.metadata.PackageNotFoundError:
-            checks.append(
-                Check(
-                    f"sdk:{distribution}",
-                    "warn",
-                    "not installed",
-                    f"Install the pinned SDK with the standard installation; the {backend} backend cannot run without it.",
-                )
-            )
-        except Exception as error:
-            checks.append(
-                Check(
-                    f"sdk:{distribution}",
-                    "warn",
-                    f"version unavailable: {type(error).__name__}: {error}",
-                    f"Reinstall the pinned SDK if the {backend} backend is required.",
-                )
-            )
-        else:
-            checks.append(Check(f"sdk:{distribution}", "ok", f"{distribution} {version}"))
-    return checks
-
-
-def check_backend_binaries(*, check_version: bool = False) -> list[Check]:
-    checks = []
-    for name in BACKEND_BINARIES:
-        path = _which(name)
-        if path is None:
-            checks.append(
-                Check(
-                    f"binary:{name}",
-                    "skip",
-                    "not found",
-                    f"Install {name} and put it on PATH to enable that managed backend; other backends work without it.",
-                )
-            )
-            continue
-        if not check_version:
-            checks.append(Check(f"binary:{name}", "ok", f"found at {path}"))
-            continue
-        version, error = _binary_version(path)
-        if error is not None:
-            checks.append(
-                Check(
-                    f"binary:{name}",
-                    "warn",
-                    f"found at {path}; --version failed: {error}",
-                    f"Check that {name} runs in this environment; doctor does not use it otherwise.",
-                )
-            )
-        else:
-            suffix = f" ({version})" if version else ""
-            checks.append(Check(f"binary:{name}", "ok", f"found at {path}{suffix}"))
-    return checks
-
-
-def check_provider_profiles() -> Check:
-    try:
-        from evoab.provider.registry import list_provider_profiles
-
-        names = list_provider_profiles()
-    except Exception as error:
-        return Check(
-            "provider-profiles",
-            "fail",
-            f"cannot load provider registry: {type(error).__name__}: {error}",
-            "Reinstall the standard package; provider profiles are required to resolve --provider-profile.",
-        )
-    return Check(
-        "provider-profiles",
-        "ok",
-        f"{len(names)} profiles: {', '.join(names)}",
-    )
-
-
 def check_integrations(*, requested: str | None = None) -> list[Check]:
-    from evoab.integrations import load_integration
+    from evoab.envs import load_integration
 
     names: Iterable[str] = (requested,) if requested else KNOWN_INTEGRATIONS
     checks = []
@@ -387,7 +272,7 @@ def check_integrations(*, requested: str | None = None) -> list[Check]:
             )
             checks.append(
                 Check(
-                    f"integration:{name}",
+                    f"benchmark:{name}",
                     status,
                     f"not importable: {type(error).__name__}: {error}",
                     hint,
@@ -396,7 +281,7 @@ def check_integrations(*, requested: str | None = None) -> list[Check]:
         else:
             checks.append(
                 Check(
-                    f"integration:{name}",
+                    f"benchmark:{name}",
                     "ok",
                     "importable; get_integration_spec present",
                 )
@@ -404,62 +289,14 @@ def check_integrations(*, requested: str | None = None) -> list[Check]:
     return checks
 
 
-def check_skills_root(*, environ: Mapping[str, str] | None = None) -> Check:
-    environment = os.environ if environ is None else environ
-    configured = environment.get("EVOAB_SKILLS_DIR")
-    if configured:
-        root = Path(configured).expanduser()
-        source = "EVOAB_SKILLS_DIR"
-    else:
-        root = _packaged_skills_root()
-        source = "packaged"
-    if not root.exists():
-        return Check(
-            "skills-root",
-            "fail",
-            f"{source} skills root does not exist: {root}",
-            "Point EVOAB_SKILLS_DIR at a complete skills library or reinstall the package."
-            if configured
-            else "Reinstall the package; the packaged skills root is missing.",
-        )
-    if not root.is_dir():
-        return Check(
-            "skills-root",
-            "fail",
-            f"{source} skills root is not a directory: {root}",
-            "Point EVOAB_SKILLS_DIR at a directory, not a file.",
-        )
-    general = root / "general"
-    if not general.is_dir():
-        return Check(
-            "skills-root",
-            "fail",
-            f"{source} skills root has no general/ directory: {root}",
-            "A complete skills library contains general/ and the environment namespace directories.",
-        )
-    if not _access(root, os.R_OK | os.X_OK):
-        return Check(
-            "skills-root",
-            "fail",
-            f"{source} skills root is not readable: {root}",
-            "Fix permissions on the skills library so the agent can read it.",
-        )
-    return Check("skills-root", "ok", f"{root} ({source}, general/ present)")
-
 
 def check_output_dir(
     output_dir: str | os.PathLike[str] | None = None,
     *,
     environ: Mapping[str, str] | None = None,
 ) -> Check:
-    environment = os.environ if environ is None else environ
-    configured = (
-        os.fspath(output_dir)
-        if output_dir is not None
-        else environment.get("EVOAB_OUTPUT_DIR")
-    )
-    target = Path(configured).expanduser() if configured else Path("outputs")
-    hint = "Pass --output-dir or set EVOAB_OUTPUT_DIR to a writable directory."
+    target = Path(output_dir).expanduser() if output_dir is not None else default_runs_root(environ)
+    hint = "Pass --output-dir or set EVOAB_RUNS_ROOT to a writable directory."
     if target.exists():
         if not target.is_dir():
             return Check("output-dir", "fail", f"{target} exists and is not a directory", hint)
@@ -482,23 +319,10 @@ def check_output_dir(
     return Check("output-dir", "fail", f"{target} does not exist and parent {parent} is not writable", hint)
 
 
-def check_environment_variables(*, environ: Mapping[str, str] | None = None) -> list[Check]:
-    environment = os.environ if environ is None else environ
-    checks = []
-    for name, hint in ENVIRONMENT_VARIABLES:
-        present = bool(environment.get(name))
-        if present:
-            checks.append(Check(f"env:{name}", "ok", "set"))
-        else:
-            checks.append(Check(f"env:{name}", "warn", "unset", hint))
-    return checks
-
-
 def run_checks(
     *,
     integration: str | None = None,
     output_dir: str | os.PathLike[str] | None = None,
-    check_binaries: bool = False,
     environ: Mapping[str, str] | None = None,
 ) -> DoctorReport:
     """Run every offline check and return an ordered, structured report."""
@@ -509,13 +333,8 @@ def run_checks(
         check_package_split(),
     ]
     checks.extend(check_required_dependencies())
-    checks.extend(check_agent_sdks())
-    checks.extend(check_backend_binaries(check_version=check_binaries))
-    checks.append(check_provider_profiles())
     checks.extend(check_integrations(requested=integration))
-    checks.append(check_skills_root(environ=environment))
     checks.append(check_output_dir(output_dir, environ=environment))
-    checks.extend(check_environment_variables(environ=environment))
     return DoctorReport(tuple(checks))
 
 

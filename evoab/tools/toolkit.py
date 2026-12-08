@@ -6,9 +6,12 @@ import threading
 import json
 from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import Any, Callable, Literal
+from typing import TYPE_CHECKING, Any, Callable, Literal
 
-from evoab.telemetry.logging import get_logger
+from evoab.records.telemetry.logging import get_logger
+
+if TYPE_CHECKING:
+    from evoab.runtime.episode import Stop
 
 logger = get_logger("toolkit")
 
@@ -102,15 +105,12 @@ class ToolProvider:
     def get_tools(self) -> list[ToolDef]:
         raise NotImplementedError
 
-    def get_declared_tools(self) -> list[ToolDef]:
-        """Declare selectable bindings without enabling optional backends or permissions."""
-        return self.get_tools()
-
 
 class Toolkit:
     """Register tools, expose schemas, and dispatch calls."""
 
-    def __init__(self):
+    def __init__(self, *, stop_condition: Callable[[], Stop | None] = lambda: None):
+        self._stop_condition = stop_condition
         self._tools: dict[str, ToolDef] = {}
         self._event_bus: Any = None
         self._tool_execution_seq: int = 0
@@ -159,7 +159,10 @@ class Toolkit:
 
         # Emit ToolResult even when a handler raises so the failure is recorded.
         try:
-            result = tool_def.handler(**input_dict)
+            if stop := self._stop_condition():
+                result = ToolOutput(success=False, error=stop.message, extra={"no_execution": True})
+            else:
+                result = tool_def.handler(**input_dict)
         except Exception as e:
             import traceback
 
@@ -189,9 +192,9 @@ class Toolkit:
         """Record a receipt, including admission failures with no executed step."""
         result_dict = result.to_dict()
         if self._event_bus:
-            from evoab.events import ToolResult as ToolResultEvent
-            from evoab.execution import current_execution_id
-            from evoab.execution.correlation import current_call
+            from evoab.records.events import ToolResult as ToolResultEvent
+            from evoab.runtime import current_execution_id
+            from evoab.runtime.correlation import current_call
 
             self._event_bus.emit(
                 ToolResultEvent(

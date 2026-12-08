@@ -14,15 +14,20 @@ environment's ``motion_execution`` metadata selects one of two modes:
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Mapping
 from typing import Any
 
 import numpy as np
 
-from evoab.services.environment.contracts import (
+from evoab.envs.protocol.contracts import (
     GoalRegionRequest,
     ArmCommand,
+    ArmDescription,
+    ArmState,
+    EnvironmentDescription,
     EnvironmentState,
+    HOLD_CURRENT_POSE,
+    HoldTarget,
     JointCommand,
     JointTarget,
     NativeCommand,
@@ -34,11 +39,11 @@ from evoab.services.environment.contracts import (
     StepRequest,
 )
 from evoab.tools.gripper.contracts import (
-    GripperRequest,
-    HoldRequest,
     MotionParameters,
     MoveRequest,
-    motion_profiles,
+    MoveTarget,
+    StationaryRequest,
+    motion_parameters,
 )
 from evoab.tools.gripper.pose import (
     pose_waypoint,
@@ -83,7 +88,7 @@ class PoseTracker:
 
     def __init__(
         self, *, initial_pose, target_xyz, target_quaternion, gripper: float,
-        rotation_radius_m: float, profile: MotionParameters,
+        rotation_radius_m: float, parameters: MotionParameters,
     ) -> None:
         self.previous = vector(initial_pose, 7, "initial_pose")
         self.target_xyz = vector(target_xyz, 3, "xyz")
@@ -92,7 +97,7 @@ class PoseTracker:
         self.execution_quaternion = self.target_quaternion.copy()
         self.gripper = gripper
         self.rotation_radius_m = rotation_radius_m
-        self.profile = profile
+        self.parameters = parameters
         self.position_errors: list[float] = []
         self.orientation_errors: list[float] = []
         self.prior_score = self.position_error + .1 * self.orientation_error
@@ -112,13 +117,13 @@ class PoseTracker:
 
     @property
     def reached(self) -> bool:
-        return (self.position_error <= self.profile.position_tolerance_m
-                and self.orientation_error <= self.profile.orientation_tolerance_rad)
+        return (self.position_error <= self.parameters.position_tolerance_m
+                and self.orientation_error <= self.parameters.orientation_tolerance_rad)
 
     def set_execution_goal(self, pose: Pose) -> None:
         xyz, orientation = vector(pose.position, 3, "execution_goal"), quaternion(pose.quaternion)
-        if (np.linalg.norm(xyz - self.target_xyz) > self.profile.position_tolerance_m
-                or quaternion_distance(orientation, self.target_quaternion) > self.profile.orientation_tolerance_rad):
+        if (np.linalg.norm(xyz - self.target_xyz) > self.parameters.position_tolerance_m
+                or quaternion_distance(orientation, self.target_quaternion) > self.parameters.orientation_tolerance_rad):
             raise RequestRejected("Recovered goal exceeds the original target tolerance")
         self.execution_xyz, self.execution_quaternion = xyz, orientation
         self.position_errors.clear()
@@ -132,7 +137,7 @@ class PoseTracker:
         xyz = self.execution_xyz if self.hold_pose is None else self.position(self.hold_pose)
         orientation = self.execution_quaternion if self.hold_pose is None else self.hold_pose[3:]
         return pose_waypoint(
-            self.previous, xyz, orientation, max_step_m=self.profile.max_step_m,
+            self.previous, xyz, orientation, max_step_m=self.parameters.max_step_m,
             rotation_radius_m=self.rotation_radius_m,
         )
 
@@ -157,8 +162,8 @@ class PoseTracker:
                 "consecutive_increases": self.worsening,
             }
         self.prior_score = score
-        position_threshold = self.profile.position_tolerance_m * .1
-        orientation_threshold = self.profile.orientation_tolerance_rad * .1
+        position_threshold = self.parameters.position_tolerance_m * .1
+        orientation_threshold = self.parameters.orientation_tolerance_rad * .1
         if (len(self.position_errors) >= 4
                 and self.position_errors[-4] - min(self.position_errors[-3:]) <= position_threshold
                 and self.orientation_errors[-4] - min(self.orientation_errors[-3:]) <= orientation_threshold):
@@ -178,8 +183,8 @@ class PoseTracker:
             "target_position": self.target_xyz.tolist(), "target_quaternion": self.target_quaternion.tolist(),
             "actual_position": self.position(self.previous).tolist(), "actual_quaternion": self.previous[3:].tolist(),
             "position_error_m": self.position_error, "orientation_error_rad": self.orientation_error,
-            "position_tolerance_m": self.profile.position_tolerance_m,
-            "orientation_tolerance_rad": self.profile.orientation_tolerance_rad,
+            "position_tolerance_m": self.parameters.position_tolerance_m,
+            "orientation_tolerance_rad": self.parameters.orientation_tolerance_rad,
             "pose_reached": self.reached,
             "execution_target_position": self.execution_xyz.tolist(),
             "execution_target_quaternion": self.execution_quaternion.tolist(),
@@ -194,12 +199,46 @@ def _pose(values) -> Pose:
     return Pose(position=tuple(values[:3]), quaternion=tuple(values[3:]))
 
 
+def _pose_tracker(arm: ArmDescription, state: ArmState, target: MoveTarget,
+                  parameters: MotionParameters) -> PoseTracker:
+    return PoseTracker(
+        initial_pose=_pose_values(state.control_pose), target_xyz=target.pose[:3],
+        target_quaternion=rpy_to_quaternion(target.pose[3:]),
+        gripper=state.gripper_command if target.gripper is None else target.gripper,
+        rotation_radius_m=arm.rotation_radius_m, parameters=parameters,
+    )
+
+
+def nominal_pose_path(description: EnvironmentDescription, state: EnvironmentState,
+                      request: MoveRequest | StationaryRequest) -> tuple[list[dict[str, Pose]], bool]:
+    """Generate stepwise move waypoints assuming each planned pose is reached exactly."""
+    initial = {name: arm.control_pose for name, arm in state.arms.items()}
+    if isinstance(request, StationaryRequest):
+        return [initial], True
+    targets = {target.arm: target for target in request.targets}
+    parameters = request.parameters(motion_parameters(description.metadata.get("motion_parameters")))
+    trackers = {arm.name: _pose_tracker(arm, state.arms[arm.name], targets[arm.name], parameters)
+                for arm in description.arms if arm.name in targets}
+    path = []
+    for _ in range(request.max_steps):
+        waypoint = initial.copy()
+        for name, tracker in trackers.items():
+            pose = tracker.waypoint()
+            waypoint[name] = _pose(pose)
+            tracker.update(pose)
+        path.append(waypoint)
+        if all(tracker.reached for tracker in trackers.values()):
+            return path, True
+    return path, False
+
+
 def _rejection_evidence(diagnostics: dict) -> dict:
     """Keep the failed planning evidence; full diagnostics live in primitive receipts."""
     evidence = {key: diagnostics[key] for key in ("reason", "arm", "solver", "message") if key in diagnostics}
     arms = {
         name: {key: item[key] for key in (
-            "ik_status", "max_joint_delta_rad", "joint_delta_limit_rad", "exceeded_joint_indices", "recovery",
+            "ik_status", "max_joint_delta_rad", "joint_delta_limit_rad", "exceeded_joint_indices",
+            "jacobian_ratio", "min_jacobian_ratio", "recovery",
         ) if key in item}
         for name, item in diagnostics.get("arms", {}).items()
         if "arm" not in diagnostics or name == diagnostics["arm"]
@@ -228,11 +267,16 @@ class MotionExecutor:
             raise RuntimeError("Environment state does not match its arm description")
         return state
 
-    def _held(self, state: EnvironmentState) -> dict[str, ArmCommand]:
-        return {
-            name: ArmCommand(pose=arm.control_pose, gripper=arm.gripper_command)
-            for name, arm in state.arms.items()
-        }
+    def _held(self, state: EnvironmentState, grippers: Mapping[str, float] | None = None,
+              *, moving: Collection[str] = ()) -> dict[str, ArmCommand | JointTarget | HoldTarget]:
+        grippers = grippers or {}
+        held = {name: arm for name, arm in state.arms.items() if name not in moving}
+        if getattr(self.backend, "supports_pose_hold", False):
+            return {name: HoldTarget(hold_current=True, gripper=grippers.get(name)) for name in held}
+        if held and self.backend.description.metadata.get("physical_hardware"):
+            raise RequestRejected("The hardware service must support holding the current pose at dispatch")
+        return {name: ArmCommand(pose=arm.control_pose, gripper=grippers.get(name, arm.gripper_command))
+                for name, arm in held.items()}
 
     def _held_joints(self, state: EnvironmentState, grippers: dict[str, float] | None = None) -> dict[str, JointTarget]:
         """Every arm at its measured joints; only the named grippers change."""
@@ -271,11 +315,13 @@ class MotionExecutor:
             self.on_step(receipt.state)
         return receipt
 
-    def _motion(self, before: EnvironmentState, after: EnvironmentState, active: set[str]) -> tuple[dict, list[str]]:
+    def _motion(self, before: EnvironmentState, receipt: StepReceipt, active: set[str]) -> tuple[dict, list[str]]:
         motions, unsafe = {}, []
+        held = receipt.diagnostics.get("held_poses_at_dispatch", {})
         for name in self.arms:
-            old = _pose_values(before.arms[name].control_pose)
-            new = _pose_values(after.arms[name].control_pose)
+            start = Pose.model_validate(held[name]) if name in held else before.arms[name].control_pose
+            old = _pose_values(start)
+            new = _pose_values(receipt.state.arms[name].control_pose)
             moved = float(np.linalg.norm(new[:3] - old[:3]))
             rotated = quaternion_distance(new[3:], old[3:])
             motions[name] = {"translation_m": moved, "rotation_rad": rotated}
@@ -291,17 +337,11 @@ class MotionExecutor:
         participants = self._participants([target.arm for target in request.targets])
         start = state = self._state()
         metadata = self.backend.description.metadata
-        profile = request.parameters(motion_profiles(metadata.get("motion_profiles")))
+        parameters = request.parameters(motion_parameters(metadata.get("motion_parameters")))
         trackers, openings = {}, {}
         for name in participants:
             target, arm = targets[name], state.arms[name]
-            trackers[name] = PoseTracker(
-                initial_pose=_pose_values(arm.control_pose), target_xyz=target.pose[:3],
-                target_quaternion=rpy_to_quaternion(target.pose[3:]),
-                gripper=arm.gripper_command if target.gripper is None else target.gripper,
-                rotation_radius_m=self.arms[name].rotation_radius_m,
-                profile=profile,
-            )
+            trackers[name] = _pose_tracker(self.arms[name], arm, target, parameters)
             if target.gripper is not None and (tracker := opening_tracker(target.gripper, name, metadata)):
                 openings[name] = tracker
                 openings[name].update(arm)
@@ -314,7 +354,7 @@ class MotionExecutor:
             if state.ended:
                 reason = "native_end"
                 break
-            command_arms = self._held(start)
+            command_arms = self._held(start, moving=participants)
             waypoints = {name: tracker.waypoint() for name, tracker in trackers.items()}
             command_arms.update({
                 name: ArmCommand(pose=_pose(waypoint), gripper=trackers[name].gripper)
@@ -327,7 +367,7 @@ class MotionExecutor:
                 ik_statistics.update(arm.get("recovery", {}).get("stats", {}))
             if not receipt.accepted:
                 reason, evidence = _refusal_reason(receipt), _rejection_evidence(receipt.diagnostics)
-                motion, unsafe = self._motion(state, receipt.state, set(participants))
+                motion, unsafe = self._motion(state, receipt, set(participants))
                 state = receipt.state
                 # Rejection advances no command, but pooled physics may change observations.
                 # Refresh measurements without counting an attempt as tracking progress.
@@ -350,8 +390,8 @@ class MotionExecutor:
                     tracker = trackers[failed_arm]
                     recovered = self.backend.solve_goal_region(GoalRegionRequest(
                         arm=failed_arm, goal=_pose(np.r_[tracker.target_xyz, tracker.target_quaternion]),
-                        position_tolerance_m=profile.position_tolerance_m,
-                        orientation_tolerance_rad=profile.orientation_tolerance_rad,
+                        position_tolerance_m=parameters.position_tolerance_m,
+                        orientation_tolerance_rad=parameters.orientation_tolerance_rad,
                         expected_state_version=state.state_version,
                     ))
                     goal_recovery = {"arm": failed_arm, "trigger": evidence,
@@ -363,7 +403,7 @@ class MotionExecutor:
                         reason, evidence = "max_steps", None
                         continue
                 break
-            motion, unsafe = self._motion(state, receipt.state, set(participants))
+            motion, unsafe = self._motion(state, receipt, set(participants))
             state = receipt.state
             executed += 1
             failures = {}
@@ -405,7 +445,7 @@ class MotionExecutor:
             "goal_recovery": goal_recovery,
             "ik_statistics": dict(ik_statistics) if ik_statistics else None,
             "control_frames": {name: self.arms[name].control_frame for name in participants},
-            "profile": request.profile,
+            "motion_parameters": parameters.model_dump(),
             "arms": {name: {**tracker.feedback(), "target_gripper": tracker.gripper,
                             "actual_gripper": state.arms[name].gripper,
                             "gripper_command_submitted": executed > 0,
@@ -426,15 +466,11 @@ class MotionExecutor:
         targets = {target.arm: target for target in request.targets}
         participants = self._participants(list(targets))
         start = self._state()
-        profile = request.parameters(motion_profiles(metadata.get("motion_profiles")))
+        parameters = request.parameters(motion_parameters(metadata.get("motion_parameters")))
         trackers, openings = {}, {}
         for name in participants:
             target, arm = targets[name], start.arms[name]
-            trackers[name] = PoseTracker(
-                initial_pose=_pose_values(arm.control_pose), target_xyz=target.pose[:3],
-                target_quaternion=rpy_to_quaternion(target.pose[3:]),
-                gripper=arm.gripper_command if target.gripper is None else target.gripper,
-                rotation_radius_m=self.arms[name].rotation_radius_m, profile=profile)
+            trackers[name] = _pose_tracker(self.arms[name], arm, target, parameters)
             if target.gripper is not None and (opening := opening_tracker(target.gripper, name, metadata)):
                 openings[name] = opening
                 opening.update(arm)
@@ -442,7 +478,7 @@ class MotionExecutor:
         arms: dict[str, ArmCommand | JointTarget] = dict(self._held_joints(start))
         arms.update({name: ArmCommand(pose=_pose(np.r_[tracker.target_xyz, tracker.target_quaternion]),
                                       gripper=tracker.gripper) for name, tracker in trackers.items()})
-        receipt = self._advance(PathCommand(arms=arms, max_segments=request.max_steps, segment_m=profile.max_step_m))
+        receipt = self._advance(PathCommand(arms=arms, max_segments=request.max_steps, segment_m=parameters.max_step_m))
         state = receipt.state
         for name, tracker in trackers.items():
             tracker.update(_pose_values(state.arms[name].control_pose))
@@ -462,7 +498,7 @@ class MotionExecutor:
             "execution": "wholepath", "targets_reached": targets_reached,
             "hold_reports": receipt.diagnostics.get("hold_reports", {}),
             "control_frames": {name: self.arms[name].control_frame for name in participants},
-            "profile": request.profile,
+            "motion_parameters": parameters.model_dump(),
             "arms": {name: {**tracker.feedback(), "target_gripper": tracker.gripper,
                             "actual_gripper": state.arms[name].gripper, "gripper_command_submitted": steps > 0,
                             **(_settled(openings[name]) if name in openings else
@@ -490,7 +526,7 @@ class MotionExecutor:
         duration = steps / self.backend.description.control_frequency_hz
         receipt = self._advance(PathCommand(
             arms=self._held_joints(start, grippers), max_segments=1,
-            segment_m=motion_profiles(metadata.get("motion_profiles"))["standard"].max_step_m,
+            segment_m=motion_parameters(metadata.get("motion_parameters")).max_step_m,
             min_duration_s=duration))
         state = receipt.state
         for name, opening in openings.items():
@@ -504,14 +540,21 @@ class MotionExecutor:
                                {"opening_reached": None, "opening_status": "unavailable"})}
                      for name, value in grippers.items()},
             "hold_reports": receipt.diagnostics.get("hold_reports", {}),
-            "requested_steps": steps, "requested_duration_s": duration, "steps_executed": int(receipt.accepted),
+            "requested_max_steps": steps, "requested_duration_s": duration, "steps_executed": int(receipt.accepted),
             "executed_native_steps": executed, "stop_reason": reason or "requested_step_budget",
             "stop_evidence": evidence, "no_execution": executed == 0,
         }
 
+    def stationary(self, request: StationaryRequest) -> dict:
+        self._participants(request.arms)
+        steps, grippers = request.max_steps, request.grippers
+        run = self._stationary_wholepath if self.wholepath else self._stationary
+        feedback = run(steps, grippers)
+        for name in request.closing_arms:
+            feedback["arms"][name]["closing_command"] = True
+        return feedback
+
     def _stationary(self, steps: int, grippers: dict[str, float]) -> dict:
-        if self.wholepath:
-            return self._stationary_wholepath(steps, grippers)
         start = state = self._state()
         metadata = self.backend.description.metadata
         openings = {name: tracker for name, value in grippers.items()
@@ -525,15 +568,12 @@ class MotionExecutor:
             if state.ended:
                 reason = "native_end"
                 break
-            arms = self._held(state)
-            for name, opening in grippers.items():
-                arms[name] = ArmCommand(pose=arms[name].pose, gripper=opening)
-            receipt = self._advance(PoseCommand(arms=arms))
+            receipt = self._advance(PoseCommand(arms=self._held(state, grippers)))
             if receipt.accepted or receipt.execution_outcome in {"partial", "unknown"}:
                 no_execution = False
             if not receipt.accepted:
                 reason, evidence = _refusal_reason(receipt), _rejection_evidence(receipt.diagnostics)
-                motion, unsafe = self._motion(state, receipt.state, set())
+                motion, unsafe = self._motion(state, receipt, set())
                 state = receipt.state
                 for name, opening in openings.items():
                     opening.update(state.arms[name], advanced=False)
@@ -543,7 +583,7 @@ class MotionExecutor:
                     reason, evidence = "unsafe_motion", {"arms": motion, "unsafe_arms": unsafe,
                                                         "rejection": evidence}
                 break
-            motion, unsafe = self._motion(state, receipt.state, set())
+            motion, unsafe = self._motion(state, receipt, set())
             state = receipt.state
             executed += 1
             for name, opening in openings.items():
@@ -559,31 +599,12 @@ class MotionExecutor:
                             **(openings[name].feedback() if name in openings else
                                {"opening_reached": None, "opening_status": "unavailable"})}
                      for name, value in grippers.items()},
-            "requested_steps": steps, "steps_executed": executed,
+            "requested_max_steps": steps, "steps_executed": executed,
             "executed_native_steps": state.native_steps - start.native_steps,
             "stop_reason": reason, "stop_evidence": evidence,
             "no_execution": no_execution,
         }
         return feedback
-
-    def gripper(self, request: GripperRequest) -> dict:
-        participants = self._participants(request.arms)
-        target = 0.0 if request.action == "grasp" else 1.0
-        if not set(request.openings) <= set(participants) or any(not 0 <= value <= 1 for value in request.openings.values()):
-            raise RequestRejected("Invalid gripper targets")
-        if request.action == "grasp" and request.openings:
-            raise RequestRejected("grasp preserves the native closing preload")
-        targets = {name: request.openings.get(name, target) for name in participants}
-        feedback = self._stationary(request.steps, targets)
-        feedback["action"] = request.action
-        return feedback
-
-    def hold(self, request: HoldRequest) -> dict:
-        feedback = self._stationary(request.steps, {})
-        feedback["action"] = "hold"
-        return feedback
-
-
 
 class ClientPrimitiveBackend:
     """Adapt ``EnvironmentClient`` to the motion program's step interface.
@@ -600,6 +621,7 @@ class ClientPrimitiveBackend:
         if client.info is None:
             raise RuntimeError("EnvironmentClient.connect() must precede motion tools")
         self.description = client.info.environment
+        self.supports_pose_hold = HOLD_CURRENT_POSE in client.info.capabilities
         self._state = state.model_copy(deep=True) if state is not None else None
         self.last_reply = None
         self.on_reply = on_reply
