@@ -345,7 +345,7 @@ class MotionExecutor:
         executed = 0
         no_execution = True
         reason, evidence = "max_steps", None
-        recovery_attempted, goal_recovery = False, None
+        recovery_attempted, projection_queried, goal_recovery = False, False, None
         ik_statistics = Counter()
         while executed < request.max_steps:
             if state.ended:
@@ -378,25 +378,56 @@ class MotionExecutor:
                                                         "rejection": evidence}
                     break
                 failed_arm = receipt.diagnostics.get("arm")
-                if (not recovery_attempted and failed_arm in trackers
+                if (failed_arm in trackers
                         and receipt.diagnostics.get("reason") in {"ik_failed", "joint_jump_rejected", "ik_candidate_rejected"}
                         and self.backend.description.metadata.get("goal_region_search")):
-                    recovery_attempted = True
-                    tracker = trackers[failed_arm]
-                    recovered = self.backend.solve_goal_region(GoalRegionRequest(
-                        arm=failed_arm, goal=_pose(np.r_[tracker.target_xyz, tracker.target_quaternion]),
-                        position_tolerance_m=parameters.position_tolerance_m,
-                        orientation_tolerance_rad=parameters.orientation_tolerance_rad,
-                        expected_state_version=state.state_version,
-                    ))
-                    goal_recovery = {"arm": failed_arm, "trigger": evidence,
-                                     **recovered.model_dump(mode="json")}
-                    if recovered.state_version != state.state_version:
-                        raise RequestRejected("Recovered goal is based on a stale state")
-                    if recovered.found:
-                        tracker.set_execution_goal(recovered.pose)
-                        reason, evidence = "max_steps", None
-                        continue
+                    if not recovery_attempted:
+                        recovery_attempted = True
+                        tracker = trackers[failed_arm]
+                        recovered = self.backend.solve_goal_region(GoalRegionRequest(
+                            arm=failed_arm, goal=_pose(np.r_[tracker.target_xyz, tracker.target_quaternion]),
+                            position_tolerance_m=parameters.position_tolerance_m,
+                            orientation_tolerance_rad=parameters.orientation_tolerance_rad,
+                            expected_state_version=state.state_version,
+                        ))
+                        goal_recovery = {"arm": failed_arm, "trigger": evidence,
+                                         **recovered.model_dump(mode="json")}
+                        if recovered.state_version != state.state_version:
+                            raise RequestRejected("Recovered goal is based on a stale state")
+                        if recovered.found:
+                            tracker.set_execution_goal(recovered.pose)
+                            reason, evidence = "max_steps", None
+                            continue
+                        nearest = (recovered.diagnostics or {}).get("nearest_feasible_pose")
+                        if isinstance(nearest, Mapping):
+                            goal_recovery["nearest_feasible_pose"] = dict(nearest)
+                            if isinstance(evidence, dict):
+                                evidence = {**evidence, "nearest_feasible_pose": dict(nearest)}
+                    elif not projection_queried:
+                        projection_queried = True
+                        tracker = trackers[failed_arm]
+                        projected = self.backend.solve_goal_region(GoalRegionRequest(
+                            arm=failed_arm, goal=_pose(np.r_[tracker.target_xyz, tracker.target_quaternion]),
+                            position_tolerance_m=parameters.position_tolerance_m,
+                            orientation_tolerance_rad=parameters.orientation_tolerance_rad,
+                            expected_state_version=state.state_version,
+                        ))
+                        if projected.state_version != state.state_version:
+                            raise RequestRejected("Projected goal is based on a stale state")
+                        nearest = (projected.diagnostics or {}).get("nearest_feasible_pose")
+                        if not isinstance(nearest, Mapping) and projected.found and projected.pose is not None:
+                            nearest = {
+                                "pose": [*projected.pose.position, *quaternion_to_rpy(projected.pose.quaternion).tolist()],
+                                "position_delta_m": (projected.diagnostics or {}).get("position_error_m"),
+                                "orientation_delta_rad": (projected.diagnostics or {}).get("orientation_error_rad"),
+                                "projection_mode": (projected.diagnostics or {}).get("source", "goal_region"),
+                                "step1_feasible": True,
+                            }
+                        if isinstance(nearest, Mapping):
+                            if isinstance(goal_recovery, dict):
+                                goal_recovery["nearest_feasible_pose"] = dict(nearest)
+                            if isinstance(evidence, dict):
+                                evidence = {**evidence, "nearest_feasible_pose": dict(nearest)}
                 break
             motion, unsafe = self._motion(state, receipt, set(participants))
             state = receipt.state
