@@ -204,7 +204,7 @@ def _pose_tracker(arm: ArmDescription, state: ArmState, target: MoveTarget,
     return PoseTracker(
         initial_pose=_pose_values(state.control_pose), target_xyz=target.pose[:3],
         target_quaternion=rpy_to_quaternion(target.pose[3:]),
-        gripper=state.gripper_command if target.gripper is None else target.gripper,
+        gripper=state.gripper_command,
         rotation_radius_m=arm.rotation_radius_m, parameters=parameters,
     )
 
@@ -338,13 +338,10 @@ class MotionExecutor:
         start = state = self._state()
         metadata = self.backend.description.metadata
         parameters = request.parameters(motion_parameters(metadata.get("motion_parameters")))
-        trackers, openings = {}, {}
-        for name in participants:
-            target, arm = targets[name], state.arms[name]
-            trackers[name] = _pose_tracker(self.arms[name], arm, target, parameters)
-            if target.gripper is not None and (tracker := opening_tracker(target.gripper, name, metadata)):
-                openings[name] = tracker
-                openings[name].update(arm)
+        trackers = {
+            name: _pose_tracker(self.arms[name], state.arms[name], targets[name], parameters)
+            for name in participants
+        }
         executed = 0
         no_execution = True
         reason, evidence = "max_steps", None
@@ -373,8 +370,6 @@ class MotionExecutor:
                 # Refresh measurements without counting an attempt as tracking progress.
                 for name, tracker in trackers.items():
                     tracker.previous = _pose_values(state.arms[name].control_pose)
-                for name, opening in openings.items():
-                    opening.update(state.arms[name], advanced=False)
                 if state.ended:
                     reason = "native_end"
                     break
@@ -411,8 +406,6 @@ class MotionExecutor:
                 failure = tracker.update(_pose_values(state.arms[name].control_pose))
                 if failure is not None:
                     failures[name] = {"stop_reason": failure[0], **failure[1]}
-            for name, opening in openings.items():
-                opening.update(state.arms[name])
             if state.ended:
                 reason = "native_end"
                 break
@@ -420,28 +413,16 @@ class MotionExecutor:
                 reason, evidence = "unsafe_motion", {"arms": motion, "unsafe_arms": unsafe}
                 break
             if all(tracker.reached for tracker in trackers.values()):
-                if all(opening.reached is True for opening in openings.values()):
-                    reason = "targets_reached" if openings else "pose_reached"
-                    break
-                if any(opening.reached is None for opening in openings.values()):
-                    reason = "opening_unavailable"
-                    break
-                if any(opening.stalled for opening in openings.values()):
-                    reason = "opening_stalled"
-                    evidence = {"arms": {name: opening.feedback() for name, opening in openings.items()}}
-                    break
+                reason = "pose_reached"
+                break
             if failures:
                 name = next(iter(failures))
                 reason = failures[name]["stop_reason"]
                 evidence = {"arm": name, **failures[name], "failures": failures}
                 break
         pose_reached = all(tracker.reached for tracker in trackers.values())
-        opening_results = [opening.reached for opening in openings.values()]
-        unmeasured = any(target.gripper is not None and name not in openings for name, target in targets.items())
-        targets_reached = (False if not pose_reached or False in opening_results else
-                           None if unmeasured or None in opening_results else True)
         feedback = {
-            "targets_reached": targets_reached,
+            "targets_reached": pose_reached,
             "goal_recovery": goal_recovery,
             "ik_statistics": dict(ik_statistics) if ik_statistics else None,
             "control_frames": {name: self.arms[name].control_frame for name in participants},
@@ -449,12 +430,11 @@ class MotionExecutor:
             "arms": {name: {**tracker.feedback(), "target_gripper": tracker.gripper,
                             "actual_gripper": state.arms[name].gripper,
                             "gripper_command_submitted": executed > 0,
-                            **(openings[name].feedback() if name in openings else
-                               {"opening_reached": None, "opening_status": "not_requested" if targets[name].gripper is None else "unavailable"})}
+                            "opening_reached": None, "opening_status": "not_requested"}
                      for name, tracker in trackers.items()},
             "steps_executed": executed, "requested_max_steps": request.max_steps,
             "executed_native_steps": state.native_steps - start.native_steps,
-            "pose_reached": all(tracker.reached for tracker in trackers.values()),
+            "pose_reached": pose_reached,
             "stop_reason": reason, "stop_evidence": evidence,
             "no_execution": no_execution,
         }
@@ -467,13 +447,10 @@ class MotionExecutor:
         participants = self._participants(list(targets))
         start = self._state()
         parameters = request.parameters(motion_parameters(metadata.get("motion_parameters")))
-        trackers, openings = {}, {}
-        for name in participants:
-            target, arm = targets[name], start.arms[name]
-            trackers[name] = _pose_tracker(self.arms[name], arm, target, parameters)
-            if target.gripper is not None and (opening := opening_tracker(target.gripper, name, metadata)):
-                openings[name] = opening
-                opening.update(arm)
+        trackers = {
+            name: _pose_tracker(self.arms[name], start.arms[name], targets[name], parameters)
+            for name in participants
+        }
         # Idle arms hold their measured joints; a path is never retried inside this call.
         arms: dict[str, ArmCommand | JointTarget] = dict(self._held_joints(start))
         arms.update({name: ArmCommand(pose=_pose(np.r_[tracker.target_xyz, tracker.target_quaternion]),
@@ -482,28 +459,19 @@ class MotionExecutor:
         state = receipt.state
         for name, tracker in trackers.items():
             tracker.update(_pose_values(state.arms[name].control_pose))
-        for name, opening in openings.items():
-            opening.update(state.arms[name], advanced=receipt.accepted)
         reason, evidence = self._path_outcome(receipt)
         pose_reached = reason is None and all(tracker.reached for tracker in trackers.values())
-        opening_results = [opening.reached for opening in openings.values()]
-        unmeasured = any(target.gripper is not None and name not in openings for name, target in targets.items())
-        targets_reached = (False if not pose_reached or False in opening_results else
-                           None if unmeasured or None in opening_results else True)
         if reason is None:
-            reason = ("targets_reached" if openings and targets_reached else
-                      "pose_reached" if pose_reached else "target_not_reached")
+            reason = "pose_reached" if pose_reached else "target_not_reached"
         steps = state.native_steps - start.native_steps
         return {
-            "execution": "wholepath", "targets_reached": targets_reached,
+            "execution": "wholepath", "targets_reached": pose_reached,
             "hold_reports": receipt.diagnostics.get("hold_reports", {}),
             "control_frames": {name: self.arms[name].control_frame for name in participants},
             "motion_parameters": parameters.model_dump(),
             "arms": {name: {**tracker.feedback(), "target_gripper": tracker.gripper,
                             "actual_gripper": state.arms[name].gripper, "gripper_command_submitted": steps > 0,
-                            **(_settled(openings[name]) if name in openings else
-                               {"opening_reached": None, "opening_status":
-                                "not_requested" if targets[name].gripper is None else "unavailable"})}
+                            "opening_reached": None, "opening_status": "not_requested"}
                      for name, tracker in trackers.items()},
             "steps_executed": int(receipt.accepted), "requested_max_steps": request.max_steps,
             "executed_native_steps": steps, "pose_reached": pose_reached,

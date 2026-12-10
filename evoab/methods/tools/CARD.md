@@ -1,7 +1,7 @@
 # Tools
 
 One agent in a persistent session observes the scene, calls tools (`move` for
-motion and gripper operations, locate, capture, a policy through `actor_act`,
+arm motion, `set_gripper` for gripper operations, `locate`, `capture_scene`, a policy through `actor_act`,
 your `@tool` functions) and decides from their feedback. Background tool returns let
 reasoning overlap motion.
 

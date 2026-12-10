@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Split arm pose control and gripper actuation into two mutually exclusive tools:
+  `move` now accepts only arm pose targets (`targets: [{arm, pose}]`, both
+  required; or `targets` omitted to hold all arms in place; plus body targets
+  where supported) and always retains each arm's previously accepted gripper
+  command. `gripper` and `gripper_opening_m` are removed from `move` (and
+  `check_move_feasibility`) schemas and rejected on `move`. Added dedicated
+  `set_gripper` (`targets: [{arm, gripper | gripper_opening_m}]`, `max_steps`
+  default 6) for stationary grasping, releasing, and explicit openings while
+  holding arm poses; `set_gripper` rejects `pose` and `tolerance`. Migrate all
+  gripper calls from `move` to `set_gripper`; no compatibility aliases are kept.
+
 - Make `locate` pixel coordinates explicit: replace every `[row, col]` input
   with `{"x_px": col, "y_px": row}` in `points`, segment `point`, and
   triangulation `observations[].pixel` (including batched `correspondences`).

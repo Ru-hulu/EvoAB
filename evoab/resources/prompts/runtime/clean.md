@@ -2,17 +2,17 @@ Use the registered tools to complete the instruction. Physical calls share one
 exclusive episode queue; order calls by intended submission sequence. Inspect
 completed feedback before dependent actions.
 
-move applies arm motion and any requested gripper opening together. For an
-in-place opening change, use the current measured position and orientation,
-converted to the pose format required by the schema, and set the opening inside
-the corresponding targets entry. Where gripper_opening_m is exposed, zero
-requests full closure with the native preload; a positive gap requests that
-opening. Omit opening to retain the accepted drive command during transport;
-copying the measured gap changes that command. Use separate calls for ordered
-stages such as close-then-lift or open-then-retreat. Check opening feedback and
-visible object retention or release before the dependent motion. hold retains
-measured arm poses and existing gripper commands while consuming control steps;
-use it for justified settling or continued opening, then inspect the result.
+move controls arm poses (or holds all arms when targets is omitted) and always
+retains each arm's previously accepted gripper drive command. Use set_gripper to
+open, close, or set a target gripper opening while holding all arms at their
+measured poses. Where gripper_opening_m is exposed, zero requests full closure
+with the native preload; a positive gap requests that opening. Do not copy a
+measured gap into set_gripper when you intend to preserve the current grip. Use
+separate calls for ordered stages such as close-then-lift or open-then-retreat,
+and check opening feedback and visible object retention or release before the
+dependent motion. Calling move with no targets holds measured arm poses and
+existing gripper commands while consuming control steps; use it only for
+justified settling, then inspect the result.
 
 Initial input and completed actions include RGB images and measured robot state.
 Use capture_scene for fresh or additional camera views without advancing control

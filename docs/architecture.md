@@ -29,7 +29,7 @@ Two rules hold everywhere:
    `run_program`), and `action` (the model itself emits action chunks). Acting
    only through `action` is the stateless Direct loop; next to `tools` or `code`,
    the chunk is one more call in the agent's session. There is no fourth way.
-2. **Everything else is a tool.** Motion and gripper control (`move`), perception
+2. **Everything else is a tool.** Motion (`move`), gripper control (`set_gripper`), perception
    (`locate`) and **policies** are tools reached through `tools` or `code`; motion
    tools are not "direct control". A policy (a VLA, a world-action
    model, a scripted or learned controller) maps observations and an instruction
@@ -106,7 +106,7 @@ editing them changes method behavior.
 
   | Provider | Tools | Availability or inputs |
   |---|---|---|
-  | `gripper` | `move`, `check_move_feasibility` where supported | Pose goals, grasp, release, hold, and kinematic checks |
+  | `gripper` | `move`, `set_gripper`, `check_move_feasibility` where supported | Arm pose goals/holds (`move`), stationary gripper actuation (`set_gripper`), and kinematic checks |
   | `scene` | `view_env_state`, `capture_scene`, `locate`, `get_robot_status` | Cameras, calibration, optional SAM3 URL and live state |
   | `episode` | `finish` | |
   | `hybrid` | `actor_act`: run a policy (VLA/WAM or Direct) from the actor service | Actor URL, checkpoint and integration binding |

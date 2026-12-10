@@ -331,8 +331,9 @@ robot in the zero state for the next query.
 
 The [R1 Lite hardware adapter](../evoab/embody/r1_lite/adapter.py) uses Galaxea's
 ROS 2 Humble pose controller, arm and gripper feedback, and compressed RGB
-cameras. In a prepared episode, the EvoAB `move` tool controls arm pose and
-supports grasping, releasing, and holding in place. It uses the
+cameras. In a prepared episode, the EvoAB `move` tool controls arm poses (and
+holds in place when `targets` is omitted), while `set_gripper` opens, closes, or
+sets target openings while holding arm poses. It uses the
 SDK's end-effector origin in one fixed control frame. Keep the torso and
 chassis fixed. See Galaxea's [motion control interface](https://docs.galaxea-dynamics.com/R1Lite/en/docs/2026/software_interface/r1lite_motion_control/)
 and [driver interface](https://docs.galaxea-dynamics.com/R1Lite/en/docs/2026/software_interface/r1lite_driver/).
@@ -615,14 +616,14 @@ LIBERO-PRO, CALVIN, and R1 Lite support the tool. Hardware feedback that fails
 the configured freshness checks returns an error. Use `view_env_state` to read
 a saved record. Generic Gym manifests currently expose recorded observations.
 
-The `move` tool also supports stationary arm and gripper operations. To hold all
-arms, call `move` with optional `max_steps` and no targets. To grasp or release,
-provide `targets` with the arm name and `gripper: "close"` or
-`gripper: "open"`, leaving out the pose. For example,
-`{"targets":[{"arm":"left","gripper":"open"}],"max_steps":6}` opens the left
-gripper while holding both arms. The controller resolves held poses at dispatch
-on the R1 Lite hardware service. Existing recipes and SDK calls should replace
-standalone `grasp`, `release`, and `hold` calls with these `move` arguments.
+Arm pose control and gripper actuation are separate tools: `move` accepts only
+arm pose targets (or no `targets` to hold all arms in place) and always retains
+existing gripper commands, while `set_gripper` changes gripper state while
+holding all arms at their measured poses. For example,
+`set_gripper({"targets":[{"arm":"left","gripper":"open"}],"max_steps":6})` opens
+the left gripper while holding both arms. The controller resolves held poses at
+dispatch on the R1 Lite hardware service. Existing recipes and SDK calls should
+migrate gripper arguments out of `move` into `set_gripper`.
 
 ## Results
 

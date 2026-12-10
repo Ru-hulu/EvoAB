@@ -6,7 +6,7 @@
     "capture_scene", "view_env_state", "get_robot_status", "locate",
     "tool_status",
   ]);
-  const ACT_TOOLS = new Set(["move", "grasp", "release", "hold", "actor_act", "wait_for_tool", "cancel_tool"]);
+  const ACT_TOOLS = new Set(["move", "set_gripper", "grasp", "release", "hold", "actor_act", "wait_for_tool", "cancel_tool"]);
 
   function nearestDirectImages(trace, targetStep) {
     const frames = trace.frames || [];
@@ -69,6 +69,11 @@
       const g = args.gripper != null ? ` · 夹爪 ${args.gripper}` : "";
       if (Array.isArray(pos)) return `move · 移至 ${formatVec(pos, 3)}${g}`;
       return `move · 机械臂移动${g}`;
+    }
+    if (name === "set_gripper") {
+      const targets = Array.isArray(args.targets) ? args.targets : [];
+      const summary = targets.map((t) => `${t.arm || "arm"}:${t.gripper ?? (t.gripper_opening_m != null ? `${t.gripper_opening_m}m` : "?")}`).join(", ");
+      return summary ? `set_gripper · 夹爪控制 (${summary})` : "set_gripper · 夹爪控制";
     }
     if (name === "grasp") return "grasp · 闭合夹爪抓取";
     if (name === "release") return "release · 张开夹爪释放";
