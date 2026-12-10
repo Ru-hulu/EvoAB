@@ -1,0 +1,58 @@
+# Example OpenArm 2.0 + FW-mini + ZED-M + wrist cameras config for EvoAB uniform runtime.
+
+[arms]
+stage_dir = "/path/to/evoab-openarm-hold"
+max_joint_step_rad = 0.18
+position_tolerance_m = 0.015
+orientation_tolerance_rad = 0.10
+left_gripper_open_rad = 0.7854
+right_gripper_open_rad = -0.7854
+
+[arms.workspace.left]
+lower_m = [-0.15, -0.10, -0.50]
+upper_m = [0.55, 0.55, 0.45]
+
+[arms.workspace.right]
+lower_m = [-0.15, -0.55, -0.50]
+upper_m = [0.55, 0.10, 0.45]
+
+[chassis]
+can_interface = "can0"
+max_linear_mps = 0.12
+max_angular_radps = 0.35
+max_step_travel_m = 0.25
+max_step_turn_rad = 1.05
+max_episode_travel_m = 0.40
+
+[[cameras]]
+name = "scene"
+role = "scene"
+backend = "zed"
+serial_number = 14324404
+width = 672
+height = 376
+fps = 30
+enable_depth = true
+#   [1.0, 0.0, 0.0, 0.0],
+#   [0.0, 1.0, 0.0, 0.0],
+#   [0.0, 0.0, 1.0, 0.0],
+#   [0.0, 0.0, 0.0, 1.0],
+# ]
+
+[[cameras]]
+name = "left_wrist"
+role = "wrist"
+backend = "opencv"
+device_index = 4
+width = 640
+height = 480
+fps = 30
+
+[[cameras]]
+name = "right_wrist"
+role = "wrist"
+backend = "opencv"
+device_index = 0
+width = 640
+height = 480
+fps = 30

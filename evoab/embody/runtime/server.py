@@ -21,6 +21,7 @@ def run_episode_server(
     default_instruction: str,
     build_adapter: Callable[[argparse.Namespace], RobotEpisodeAdapter],
     add_arguments: Callable[[argparse.ArgumentParser], None] | None = None,
+    capabilities: tuple[str, ...] | Callable[[argparse.Namespace], tuple[str, ...]] | None = None,
     argv: list[str] | None = None,
 ) -> None:
     """Run either a read-only --probe check or a supervised --enable-motion episode server."""
@@ -58,4 +59,8 @@ def run_episode_server(
             adapter.close()
         return
 
-    serve_episode(lambda: build_adapter(args), args, integration)
+    resolved_caps = capabilities(args) if callable(capabilities) else capabilities
+    if resolved_caps is not None:
+        serve_episode(lambda: build_adapter(args), args, integration, capabilities=resolved_caps)
+    else:
+        serve_episode(lambda: build_adapter(args), args, integration)
