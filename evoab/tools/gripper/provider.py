@@ -62,10 +62,12 @@ def tool_specs(arms, *, opening_models=None, parameters: MotionParameters | None
     after_arrival = (" a blocked or slipping gripper reports opening_status=not_reached." if wholepath else "")
     # Stepwise waypoint behaviour that one preflighted path does not have.
     waypoint_recovery = ("" if wholepath else
-        "On supported backends, a rejected waypoint may trigger one search for a temporary execution goal within 80% "
-        "of those tolerances. Native waypoint IK remains strict; arrival still uses measured error from the original "
-        "goal. There is no automatic return to the exact center or coarse-to-fine phase. Inspect goal_recovery and "
-        "per-arm execution_target_position/execution_target_quaternion when recovery occurs. ")
+        "On supported backends, a rejected waypoint triggers branch-aware IK projection from the current joint state: "
+        "if a branch-feasible pose exists within 80% of the call's tolerances, it is adopted as the temporary execution goal "
+        "(native waypoint IK remains strict; arrival still uses measured error from the original goal, with no automatic return to exact center). "
+        "Otherwise, goal_recovery.nearest_feasible_pose (and stop_evidence.nearest_feasible_pose) reports the closest branch-feasible "
+        "[x,y,z,roll,pitch,yaw] pose and its position/orientation deltas from the requested target so you can check clearance and adopt it if safe. "
+        "Inspect goal_recovery and per-arm execution_target_position/execution_target_quaternion when recovery occurs. ")
     rotation_budget = "" if wholepath else "Rotation consumes displacement budget. "
     path = (" One move is one preflighted path: the environment checks the whole path before dispatch, runs it "
             "without intermediate stops and arrival is checked once. The configured increment is a path segment, not "

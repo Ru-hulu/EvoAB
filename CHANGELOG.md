@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Surface `nearest_feasible_pose` from backend `solve_goal_region` diagnostics
+  directly on `goal_recovery` and `stop_evidence` whenever stepwise `move`
+  stops on IK/branch rejection without an in-tolerance execution goal, giving
+  planners a branch-feasible `[x,y,z,roll,pitch,yaw]` pose and its exact
+  position/orientation deltas instead of an empty `no_feasible_goal` failure.
+
 - Split arm pose control and gripper actuation into two mutually exclusive tools:
   `move` now accepts only arm pose targets (`targets: [{arm, pose}]`, both
   required; or `targets` omitted to hold all arms in place; plus body targets
