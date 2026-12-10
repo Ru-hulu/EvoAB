@@ -114,12 +114,8 @@ def resolve_settings(args, integration_spec, *, explicit=(), agent_enabled=True)
     local = getattr(args, "deploy", None) == "local"
     if args.env_url is None and not local:
         args.env_url = runtime_env("ENV_URL")
-    for name in (
-        "sam3_url",
-        "obs_pipeline",
-    ):
-        if getattr(args, name, None) is None:
-            setattr(args, name, runtime_env(name.upper()))
+    if getattr(args, "sam3_url", None) is None:
+        args.sam3_url = runtime_env("SAM3_URL")
     from urllib.parse import urlsplit
 
     if getattr(args, "command", None) == "run":
@@ -160,12 +156,6 @@ def resolve_settings(args, integration_spec, *, explicit=(), agent_enabled=True)
     if local:
         from evoab.envs.docker.config import validate_deployment
         validate_deployment(args)
-    if getattr(args, "obs_pipeline", None):
-        from evoab.envs.observation.toolpackage.config import load_pipeline_config
-
-        obs_path = Path(args.obs_pipeline).expanduser().resolve()
-        load_pipeline_config(obs_path)
-        args.obs_pipeline = str(obs_path)
     if agent_enabled:
         # The built-in agent: --model names a model preset (evoab models).
         NativeAgent.validate_config(args, explicit)
@@ -218,7 +208,6 @@ class SessionConfig(BaseModel):
     benchmark_options: dict[str, Any] = Field(default_factory=dict, repr=False)
     instruction: str | None = None
     sam3_url: str | None = None
-    obs_pipeline: Path | None = None
     output_dir: Path | None = None
     episode_timeout_s: int = Field(default=10800, ge=0)
     max_turns: int = Field(default=0, ge=0)

@@ -24,7 +24,6 @@ from evoab.agent.context.tool_turn import (
     latest_robot_state,
     latest_tool_turn,
 )
-from evoab.apps.workbench.trace import build_trace
 from evoab.envs.protocol.client import EnvironmentClient
 from evoab.tools.scene.provider import tool_specs
 
@@ -696,10 +695,10 @@ class ToolContextTests(unittest.TestCase):
 
             self.assertEqual(len(images(batch)), len(images(first)) + 2)
             self.assertEqual(images(last), images(first))
-            trace = build_trace(run.session_dir)
-            self.assertEqual(len(trace["rounds"]), 4)
-            self.assertEqual([c["name"] for c in trace["calls"]], ["move", "capture_scene", "capture_scene", "move", "finish"])
             rows = [json.loads(line) for line in (run.session_dir / "agent/rounds.jsonl").read_text().splitlines()]
+            self.assertEqual(len(rows), 4)
+            self.assertEqual([c["name"] for row in rows for c in row["tool_calls"]],
+                             ["move", "capture_scene", "capture_scene", "move", "finish"])
             self.assertEqual([len(row["tool_calls"]) for row in rows], [1, 2, 1, 1])
 
     def test_encode_model_image_transcodes_opaque_png_and_preserves_resolution(self):

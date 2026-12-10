@@ -1,4 +1,4 @@
-"""``evoab runs | models | benchmarks | usage | settings`` commands.
+"""``evoab models | benchmarks`` commands.
 
 ``--json`` prints machine-readable JSON for scripts and agents. API keys are
 read from standard input or an environment variable, never from command-line
@@ -11,11 +11,12 @@ import argparse
 import json
 import os
 import sys
-import time
-from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
-COMMANDS = ("runs", "models", "benchmarks", "usage", "settings")
+from evoab.apps.workbench import benchmarks
+
+COMMANDS = ("models", "benchmarks")
 
 
 def _print_json(value: Any) -> None:
@@ -31,142 +32,23 @@ def _table(rows: list[list[Any]], header: list[str]) -> None:
             print("  ".join("-" * w for w in widths))
 
 
-def _when(epoch: float | None) -> str:
-    return time.strftime("%Y-%m-%d %H:%M", time.localtime(epoch)) if epoch else "—"
+def _read_key(args) -> str | None:
+    if getattr(args, "key_env", None):
+        key = os.environ.get(args.key_env)
+        if not key:
+            sys.exit(f"environment variable {args.key_env} is empty")
+        return key
+    if getattr(args, "key_stdin", False):
+        return sys.stdin.readline().strip()
+    return None
 
 
-def _tokens(n: int | None) -> str:
-    if not n:
-        return "0"
-    return f"{n / 1e6:.2f}M" if n >= 1e6 else f"{n / 1e3:.1f}k" if n >= 1e3 else str(n)
+def _models(args) -> None:
+    from evoab.agent.models import catalog
 
-
-def _tool_time(call: dict) -> str:
-    duration = call.get("duration_s")
-    elapsed = f"{duration:.2f}s" if duration is not None else "—"
-    wait = call.get("queue_wait_s")
-    return f"{elapsed} (queue {wait:.2f}s)" if wait is not None else elapsed
-
-
-# -- runs -----------------------------------------------------------------------
-
-
-def _runs_list(bench, args) -> None:
-    runs = bench.runs()
-    if args.status:
-        runs = [r for r in runs if r["status"] == args.status]
-    runs = runs[: args.limit] if args.limit else runs
-    if args.json:
-        _print_json(runs)
-        return
-    _table([[f"#{r['short_id']}", r["status"], (r.get("task") or "").split("/")[-1][:48], r.get("benchmark"),
-             r.get("model"), r.get("attempt"), r.get("environment_steps"), f"{r.get('elapsed_s') or 0:.0f}s",
-             _tokens(r["usage"].get("total_tokens")), _when(r.get("started_at"))] for r in runs],
-           ["ID", "STATUS", "TASK", "SUITE", "MODEL", "N", "STEPS", "TIME", "TOKENS", "STARTED"])
-
-
-def _runs_show(bench, args) -> None:
-    run = bench.find_run(args.run)
-    if args.json:
-        _print_json(run)
-        return
-    for key in ("short_id", "id", "directory", "launch_id", "status", "integration", "benchmark", "task", "method", "provider",
-                "model", "reasoning_effort", "attempt", "environment_steps", "max_steps", "elapsed_s", "error",
-                "agent_message"):
-        if run.get(key) not in (None, ""):
-            print(f"{key:18} {run[key]}")
-    print(f"{'started':18} {_when(run.get('started_at'))}")
-    usage = run.get("usage") or {}
-    cache_bits = [f"{_tokens(usage.get('cached_input_tokens'))} cached"]
-    if usage.get("cache_write_tokens"):
-        cache_bits.append(f"{_tokens(usage.get('cache_write_tokens'))} cache_write")
-    reasoning = f", {_tokens(usage.get('reasoning_tokens'))} reasoning" if usage.get("reasoning_tokens") else ""
-    estimated = f" ({_tokens(usage.get('estimated_tokens'))} est)" if usage.get("estimated_tokens") else ""
-    print(f"{'usage':18} {usage.get('requests', 0)} requests, {_tokens(usage.get('input_tokens'))} in "
-          f"({', '.join(cache_bits)}), {_tokens(usage.get('output_tokens'))} out"
-          f"{reasoning}, {_tokens(usage.get('total_tokens'))} total{estimated}")
-    if run.get("usage_complete") is False:
-        print("Provider usage is incomplete because some ledger data could not be recorded or read.")
-    elif run.get("usage_recorded") is False:
-        print("No provider call ledger was recorded for this run.")
-    by_phase = run.get("usage_by_phase") or {}
-    if len(by_phase) > 1 or "compaction" in by_phase:
-        parts = [f"{k}={_tokens(v.get('total_tokens'))} ({v.get('requests', 0)} req)" for k, v in by_phase.items()]
-        print(f"{'usage_by_phase':18} {', '.join(parts)}")
-    by_role = run.get("usage_by_role") or {}
-    if len(by_role) > 1:
-        parts = [f"{k}={_tokens(v.get('total_tokens'))} ({v.get('requests', 0)} req)" for k, v in by_role.items()]
-        print(f"{'usage_by_role':18} {', '.join(parts)}")
-    by_model = run.get("usage_by_model") or {}
-    if by_model:
-        parts = [f"{model}={_tokens(usage['total_tokens'])} ({usage['requests']} req)" for model, usage in by_model.items()]
-        print(f"{'usage_by_model':18} {', '.join(parts)}")
-    timing = run.get("timing") or {}
-    if timing:
-        print(f"{'timing':18} llm {timing.get('llm_s', 0):.1f}s, tools {timing.get('tools_s', 0):.1f}s, "
-              f"queue {timing.get('queue_wait_s', 0):.2f}s "
-              f"(startup {timing.get('startup_s', 0):.1f}s, finalize {timing.get('finalize_s', 0):.1f}s)")
-        if timing.get("llm_by_model"):
-            durations = (f"{model}={duration:.2f}s" for model, duration in timing["llm_by_model"].items())
-            print(f"{'model_timing':18} {', '.join(durations)}")
-        tools_by_name = timing.get("tools_by_name") or {}
-        if tools_by_name:
-            top = [f"{k} {_tool_time(v)} ({v['calls']}x)" for k, v in list(tools_by_name.items())[:5]]
-            print(f"{'tools_timing':18} {', '.join(top)}")
-            if timing.get("tool_timing_complete") is False:
-                print("Tool and queue totals include only the measured intervals.")
-
-
-def _runs_trace(bench, args) -> None:
-    run = bench.find_run(args.run)
-    if not run.get("id"):
-        sys.exit(f"run #{run['short_id']} has no run directory yet")
-    if args.round is not None:
-        _print_json(bench.round(run["id"], args.round - 1))
-        return
-    trace = bench.trace(run["id"])
-    if args.json:
-        _print_json(trace)
-        return
-    t0 = trace["t0"] or 0
-    clock = lambda t: f"+{int((t or t0) - t0) // 60:02d}:{int((t or t0) - t0) % 60:02d}"  # noqa: E731
-    for stage in trace["stages"]:
-        print(f"{clock(stage.get('at'))}  [code]     {stage['title']}")
-    calls = {c["call_id"]: c for c in trace["calls"]}
-    for r in trace["rounds"]:
-        u = r["usage"]
-        rt = r.get("timing") or {}
-        split = f" (llm {rt['llm_s']:.1f}s, tool {rt['tool_s']:.1f}s)" if "llm_s" in rt else ""
-        cw = f", cw {_tokens(u['cache_write'])}" if u.get("cache_write") else ""
-        rs = f", rsn {_tokens(u['reasoning'])}" if u.get("reasoning") else ""
-        usage_text = (f"in {_tokens(u['input'])} (cached {_tokens(u['cached'])}{cw})  out {_tokens(u['output'])}{rs}"
-                      if r.get("usage_complete") is not False else "usage incomplete")
-        print(f"{clock(r['started_at'])}  [round {r['index'] + 1:>3}] {r['trigger']['kind']:<18} "
-              f"{r['duration_s'] or 0:6.1f}s{split}  {usage_text}")
-        for item in r["output"]:
-            if item["type"] == "message" and item.get("text"):
-                print(f"           say: {item['text'][:160]!r}")
-        for call_id in r["calls"]:
-            call = calls[call_id]
-            used = f"→ round {call['used_in_round'] + 1}" if call.get("used_in_round") is not None else "→ unused"
-            facts = call.get("robot") or {}
-            effect = (f" steps {facts['native_steps']}" + (f" stop={facts['stop_reason']}" if facts.get("stop_reason") else "")
-                      if facts.get("native_steps") is not None else "")
-            print(f"           call {call['name']} [{call['executor']}] {_tool_time(call)}{effect} {used}")
-            for nested in call["nested"]:
-                facts = nested.get("robot") or {}
-                steps = f" steps {facts['native_steps']}" if facts.get("native_steps") is not None else ""
-                print(f"             └ {nested['name']} {_tool_time(nested)}{steps}")
-    if trace.get("ending"):
-        print("ending:")
-        for line in trace["ending"]["chain"]:
-            print(f"  - {line}")
-
-
-def _models(bench, args) -> None:
     action = args.action or "list"
     if action == "list":
-        data = bench.model_settings()
+        data = catalog.settings()
         if args.json:
             _print_json(data)
             return
@@ -180,7 +62,7 @@ def _models(bench, args) -> None:
                 for p in data["providers"] if p.get("configured")], ["KEY", "NAME", "API BASE", "APIS"])
         return
     if action == "catalog":
-        result = bench.provider_models(args.provider, args.refresh)
+        result = catalog.provider_models(args.provider, args.refresh)
         if args.json:
             _print_json(result)
         else:
@@ -195,20 +77,20 @@ def _models(bench, args) -> None:
         if key := _read_key(args):
             fields["api_key"] = key
         if action == "add-provider":
-            result = bench.save_provider(fields)
+            result = catalog.save_provider(fields)
         else:
             fields.pop("name")
-            result = bench.save_provider({k: v for k, v in fields.items() if v is not None}, existing=args.name)
+            result = catalog.save_provider({k: v for k, v in fields.items() if v is not None}, existing=args.name)
     elif action == "remove-provider":
-        result = bench.delete_provider(args.name)
+        result = catalog.delete_provider(args.name)
     elif action in ("add-preset", "edit-preset"):
         fields = {"name": args.new_name if action == "edit-preset" else args.name, "provider": args.provider,
                   "model": args.model, "reasoning_effort": args.effort, "max_tokens": args.max_tokens,
                   "context_window_tokens": args.context, "temperature": args.temperature}
         fields = {k: v for k, v in fields.items() if v is not None}
-        result = bench.save_preset(fields, existing=args.name if action == "edit-preset" else None)
+        result = catalog.save_preset(fields, existing=args.name if action == "edit-preset" else None)
     elif action == "remove-preset":
-        result = bench.delete_preset(args.name)
+        result = catalog.delete_preset(args.name)
     if args.json:
         _print_json(result)
     else:
@@ -216,68 +98,11 @@ def _models(bench, args) -> None:
 
 
 def _target(benchmark: str | None) -> tuple[str | None, str]:
-    """(integration, Studio profile) for a benchmark name; a custom benchmark is its own profile."""
     if not benchmark:
         return None, "default"
     from evoab.envs import resolve_benchmark
     integration, manifest = resolve_benchmark(benchmark)
     return integration, manifest or "default"
-
-
-def _runs_launch(bench, args) -> None:
-    args.integration, profile = _target(args.benchmark)
-
-    settings = bench.settings()
-    payload = {
-        "integration": args.integration,
-        "profile": profile,
-        "task": args.task,
-        "model": args.model or settings.get("default_model"),
-        "reasoning_effort": args.effort or settings.get("default_effort") or "low",
-        "max_turns": args.max_turns,
-        "tool_style": args.tool_style,
-    }
-    if args.instruction is not None:
-        payload["instruction"] = args.instruction
-    if args.verifier_model is not None:
-        payload["verifier_model"] = args.verifier_model
-    result = bench.launch(payload)
-    if args.json:
-        _print_json(result)
-    else:
-        print(f"launched #{result['short_id']} (launch {result['launch_id']}); follow with: evoab runs show {result['short_id']}")
-
-
-def _runs_stop(bench, args) -> None:
-    run = bench.find_run(args.run)
-    if not run.get("launch_id"):
-        sys.exit("only runs started from Studio or `evoab runs launch` can be stopped here")
-    result = bench.stop(run["launch_id"])
-    _print_json(result) if args.json else print(f"stop requested for #{run['short_id']}")
-
-
-def _runs_log(bench, args) -> None:
-    run = bench.find_run(args.run)
-    if not run.get("launch_id"):
-        sys.exit("this run has no launcher log")
-    print(bench.log(run["launch_id"], args.lines))
-
-
-# -- keys -----------------------------------------------------------------------
-
-
-def _read_key(args) -> str | None:
-    if getattr(args, "key_env", None):
-        key = os.environ.get(args.key_env)
-        if not key:
-            sys.exit(f"environment variable {args.key_env} is empty")
-        return key
-    if getattr(args, "key_stdin", False):
-        return sys.stdin.readline().strip()
-    return None
-
-
-# -- benchmarks, usage, settings --------------------------------------------------
 
 
 def _dimension(task: dict) -> str:
@@ -289,38 +114,36 @@ def _clip(text: str, width: int) -> str:
     return text if len(text) <= width else text[: width - 1] + "…"
 
 
-def _task_count(bench, integration: str, profile: str) -> str:
-    """'130 (5 suites)', '34', or '—' when the benchmark's image is not pulled."""
-    tasks = bench.tasks(integration, profile)
+def _task_count(integration: str, profile: str) -> str:
+    tasks = benchmarks.tasks_for(integration, profile)
     if not tasks:
         return "—"
-    suites = bench.suites(integration, profile)
+    suites = benchmarks.suite_overview(integration, tasks)
     return f"{len(tasks)} ({len(suites)} suites)" if suites else str(len(tasks))
 
 
-def _benchmarks(bench, args) -> None:
+def _benchmarks(args) -> None:
     if args.action == "list":
-        items = bench.benchmarks()
+        items = benchmarks.overview()
         if args.json:
             _print_json(items)
             return
         rows = []
         for b in items:
-            # One row per registered custom benchmark; a benchmark is ready when its image is pulled.
             entries = ([(p["profile"], [p]) for p in b["profiles"]] if b["integration"] == "custom"
                        else [(b["integration"], b["profiles"])])
             for name, profiles in entries:
                 ready = next((p for p in profiles if p["status"] == "ready"), None)
-                rows.append([name, b["title"], _task_count(bench, *_target(name)) if ready else "—",
+                rows.append([name, b["title"], _task_count(*_target(name)) if ready else "—",
                              "image pulled" if ready else "no image"])
         _table(rows, ["BENCHMARK", "TITLE", "TASKS", "STATUS"])
         print("\nTasks of a benchmark:  evoab benchmarks tasks BENCHMARK")
     elif args.action == "tasks":
-        _tasks(bench, args)
+        _tasks(args)
     elif args.action == "previews":
         _previews(args.benchmark)
     elif args.action == "check":
-        result = bench.system_check()
+        result = benchmarks.system_check()
         if args.json:
             _print_json(result)
             return
@@ -328,19 +151,17 @@ def _benchmarks(bench, args) -> None:
             print(f"{'ok ' if check['ok'] else 'NO '} {check['key']:<15} {check['detail']}" + (f"\n      fix: {check['fix']}" if check["fix"] else ""))
 
 
-def _tasks(bench, args) -> None:
-    """Suites first for a benchmark that has them; tasks of one suite (--suite) or all (--all)."""
+def _tasks(args) -> None:
     integration, profile = _target(args.benchmark)
-    tasks = bench.tasks(integration, profile)
+    tasks = benchmarks.tasks_for(integration, profile)
     if not tasks:
         raise ValueError(f"{args.benchmark} has no tasks yet; pull its image first: evoab images pull {args.benchmark}")
-    suites = bench.suites(integration, profile)
-    from evoab.apps.workbench.benchmarks import suite_of
+    suites = benchmarks.suite_overview(integration, tasks)
     if args.suite:
         if args.suite not in {s["suite"] for s in suites}:
             known = ", ".join(s["suite"] for s in suites) or "none (this benchmark has no suites)"
             raise ValueError(f"{args.benchmark} has no suite {args.suite!r}; suites: {known}")
-        tasks = [t for t in tasks if suite_of(t["task"]) == args.suite]
+        tasks = [t for t in tasks if benchmarks.suite_of(t["task"]) == args.suite]
     elif suites and not args.all:
         if args.json:
             _print_json(suites)
@@ -366,8 +187,6 @@ def _tasks(bench, args) -> None:
 
 
 def _previews(benchmark: str) -> None:
-    """Download a benchmark's optional expert preview videos (Studio shows them beside tasks)."""
-    from types import SimpleNamespace
     from evoab.envs import apply_target
     from evoab.envs.docker.config import adapter_for
     from evoab.envs.docker.runtime import read_runtime
@@ -381,70 +200,11 @@ def _previews(benchmark: str) -> None:
     print(f"{benchmark}: expert previews downloaded")
 
 
-def _usage(bench, args) -> None:
-    data = {"calls": bench.model_usage(), "runs": bench.usage()}
-    if args.json:
-        _print_json(data)
-        return
-    calls = data["calls"]
-    print(f"model calls, last 30 days: {calls.get('requests_30d', 0)} requests, "
-          f"{_tokens(calls.get('total_tokens_30d'))} tokens ({calls.get('failed_requests_30d', 0)} failed)")
-    _table([[row["provider"], row["model"], row["requests"], _tokens(row["input_tokens"]),
-             _tokens(row["cache_read_tokens"]), _tokens(row["output_tokens"])] for row in calls.get("providers_30d", [])],
-           ["PROVIDER", "MODEL", "REQUESTS", "IN", "CACHED", "OUT"])
-    print("\nby run:")
-    _table([[row["key"], row.get("runs"), row.get("success"), row.get("requests"), _tokens(row.get("input_tokens")),
-             _tokens(row.get("cached_input_tokens")), _tokens(row.get("output_tokens")),
-             _tokens(row.get("reasoning_tokens")), _tokens(row.get("total_tokens"))]
-            for row in data["runs"]["by_model"]],
-           ["MODEL", "RUNS", "OK", "REQUESTS", "IN", "CACHED", "OUT", "REASONING", "TOTAL"])
-
-
-def _settings(bench, args) -> None:
-    if args.action == "set":
-        _print_json(bench.update_settings({args.key: args.value or None}))
-    else:
-        _print_json(bench.config() if args.json else bench.settings())
-
-
-# -- parser -----------------------------------------------------------------------
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="evoab", allow_abbrev=False)
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--runs-root", type=Path, default=None, help="Run directory (default: $EVOAB_RUNS_ROOT or ~/evoab-runs)")
     common.add_argument("--json", action="store_true", help="Print the machine-readable payload")
     sub = parser.add_subparsers(dest="command", required=True)
-
-    runs = sub.add_parser("runs", help="List, launch, inspect and stop runs").add_subparsers(dest="action", required=True)
-    p = runs.add_parser("list", parents=[common], help="List runs, newest first")
-    p.add_argument("--status", choices=("running", "starting", "success", "unverified", "failure", "error", "interrupted", "failed"))
-    p.add_argument("--limit", type=int, default=0)
-    p.set_defaults(handler=_runs_list)
-    for name, handler, help_text in (("show", _runs_show, "Summary of one run"),
-                                     ("stop", _runs_stop, "Stop a running run"),
-                                     ("log", _runs_log, "Launcher log of a run")):
-        p = runs.add_parser(name, parents=[common], help=help_text)
-        p.add_argument("run", help="Short ID (e.g. 721e018e), run directory name or launch ID")
-        if name == "log":
-            p.add_argument("--lines", type=int, default=200)
-        p.set_defaults(handler=handler)
-    p = runs.add_parser("trace", parents=[common], help="Step-by-step account of a run (rounds, tool calls, ending)")
-    p.add_argument("run")
-    p.add_argument("--round", type=int, help="Full input and output of round N (1-based), as JSON")
-    p.set_defaults(handler=_runs_trace)
-    p = runs.add_parser("launch", parents=[common], help="Start a run in the background")
-    p.add_argument("--benchmark", required=True, help="libero, libero_pro, calvin or a registered custom benchmark")
-    p.add_argument("--task", required=True, help="Task ID as listed by `evoab benchmarks tasks`, e.g. libero_object/pick_up_...")
-    p.add_argument("--instruction", help="Override the benchmark task's default instruction")
-    p.add_argument("--verifier-model", help="EvoAB model preset for post-run VLM verification (auto-enabled on custom instructions)")
-    p.add_argument("--model", help="Model preset (default: the last one launched)")
-    p.add_argument("--effort", help="Reasoning effort (default: settings.default_effort or low)")
-    p.add_argument("--max-turns", type=int, default=0, help="Maximum agent turns (0 = until episode ends)")
-    p.add_argument("--tool-style", choices=("full", "compact"), default="full",
-                   help="Tool result presentation style (default: full)")
-    p.set_defaults(handler=_runs_launch)
 
     models = sub.add_parser("models", parents=[common], help="Model providers and presets (default: list)")
     models.set_defaults(handler=_models)
@@ -500,32 +260,18 @@ def build_parser() -> argparse.ArgumentParser:
     p = bm.add_parser("previews", parents=[common], help="Download optional expert preview videos (LIBERO-PRO)")
     p.add_argument("benchmark")
     p.set_defaults(handler=_benchmarks)
-
     p = bm.add_parser("check", parents=[common], help="Check Docker, GPU containers, disk and model presets for deployment")
     p.set_defaults(handler=_benchmarks)
-    p = sub.add_parser("usage", parents=[common], help="Recorded model calls and token usage by run")
-    p.set_defaults(handler=_usage)
-
-    st = sub.add_parser("settings", help="Show or change Studio defaults").add_subparsers(dest="action")
-    p = st.add_parser("show", parents=[common])
-    p.set_defaults(handler=_settings)
-    p = st.add_parser("set", parents=[common])
-    p.add_argument("key")
-    p.add_argument("value", nargs="?")
-    p.set_defaults(handler=_settings)
     return parser
 
 
 def main(argv: list[str]) -> int:
-    from evoab.apps.workbench import Workbench, WorkbenchError
+    from evoab.agent.models import catalog
 
     args = build_parser().parse_args(argv)
-    if args.command == "settings" and not getattr(args, "action", None):
-        args.action, args.json, args.runs_root, args.handler = "show", False, None, _settings
-    bench = Workbench(args.runs_root)
     try:
-        args.handler(bench, args)
-    except (WorkbenchError, ValueError) as error:
+        args.handler(args)
+    except (catalog.CatalogError, ValueError, RuntimeError) as error:
         print(f"evoab {args.command}: {error}", file=sys.stderr)
         return 2
     return 0

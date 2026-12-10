@@ -40,12 +40,11 @@ evoab/
 ├── runtime/     scheduling, resource exclusion and episode stop control
 ├── envs/        Simulation benchmarks and shared episode integration
 │   ├── protocol/    the environment HTTP v4 protocol (snapshots, receipts)
-│   ├── observation/ optional ToolPackage observation proxy
 │   └── docker/      benchmark images (pull) and containers (start)
 ├── embody/      robot targets, uniform System 0 runtime (`runtime/`), sim/hardware drivers and kinematics
 ├── servers/     optional user-run services: perception (SAM3), session verifier
 ├── records/     artifacts, telemetry and events of a run (`trajectory.jsonl`)
-├── apps/        workbench CLI (`models`, `images`, `benchmarks`, `robots`, `runs`, `usage`, `settings`)
+├── apps/        workbench CLI (`models`, `images`, `benchmarks`, `robots`)
 └── resources/   prompts the robot agent reads at run time
 ```
 
@@ -109,11 +108,7 @@ The bound episode supplies the callable schemas:
 - **Loops**: single episode, or an episode sequence that carries programs.
 
 The scene provider uses a supplied `--sam3-url` for segmentation and depth or
-calibrated multi-view triangulation for 3D. The Observation ToolPackage
-(`envs/observation/toolpackage/`, `--obs-pipeline` or `evoab ob-proxy`) runs SAM3,
-FoundationPose and mask-IoU NMS as a proxy in front of the environment and adds
-annotated images and detections without changing image size; making it a recipe
-capability is tracked in [#12](https://github.com/Elvin-yk/EvoAB/issues/12).
+calibrated multi-view triangulation for 3D.
 
 ## Episodes and the environment protocol
 

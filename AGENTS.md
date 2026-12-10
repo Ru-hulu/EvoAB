@@ -27,11 +27,11 @@ families are examples of this architecture, not a closed list of allowed tools.
 | `agent/` | The built-in tool-calling agent: `loop.py` runs the model over robot tools; `context/` prompt and per-turn state/observation assembly; `models/` presets and client |
 | `tools/` | Define model-visible tool schemas, handlers, orchestration, feedback and resource requirements (`gripper`, `scene`, `episode`, `@tool`) |
 | `runtime/` | Schedule tool work, enforce resource exclusion and manage episode stop control |
-| `envs/` | Adapt native simulation benchmarks (`libero`, `libero_pro`, `calvin`, `custom`) and compose shared tool modules; `protocol/` the environment HTTP v4 contract and client, `observation/toolpackage/` optional enhancement proxy, `docker/` container setup and start |
+| `envs/` | Adapt native simulation benchmarks (`libero`, `libero_pro`, `calvin`, `custom`) and compose shared tool modules; `protocol/` the environment HTTP v4 contract and client, `docker/` container setup and start |
 | `embody/` | Robot targets, uniform System 0 runtime (`runtime/`), sim/hardware drivers and kinematics |
 | `servers/` | Optional user-run perception (SAM3) and session verification services |
 | `records/` | Run artifacts, telemetry and shared events (`trajectory.jsonl`) |
-| `apps/workbench/` | CLI utilities for `models`, `images`, `benchmarks`, `robots`, `runs`, `usage` and `settings` |
+| `apps/workbench/` | CLI utilities for `models`, `images`, `benchmarks`, and `robots` |
 | `resources/` | Package robot-facing runtime prompts |
 
 - To add or reproduce a method, write a recipe over the three ways of acting with
