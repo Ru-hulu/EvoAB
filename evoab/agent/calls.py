@@ -65,10 +65,13 @@ class ImageInbox:
     them to base64 text, which the model cannot see and which costs ~100k tokens.
     """
 
-    def __init__(self):
+    def __init__(self, *, suppress_tools: frozenset[str] = frozenset()):
         self.pending: list[dict[str, Any]] = []
+        self.suppress_tools = suppress_tools
 
     def add(self, call: str, images) -> str:
+        if call in self.suppress_tools:
+            return "Current camera images are attached in this turn's current_observation."
         for image in images:
             data, mime = encode_model_image(image.data, image.mime_type)
             self.pending += build_image_content_blocks(data, mime, image.name or "image",

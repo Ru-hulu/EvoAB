@@ -79,16 +79,38 @@ def _frame_and_image(client, manifest, camera, *, mirror, load_depth=True):
     return frame, rgb_data
 
 
-def locate(episode, *, perception, method, snapshot_id, camera=None, target=None, prompt=None, point=None, points=None,
+_BATCH_COLORS = (
+    (255, 59, 48),    # red
+    (52, 199, 89),    # green
+    (0, 199, 255),    # cyan
+    (255, 204, 0),    # yellow
+    (255, 45, 165),   # magenta
+    (255, 149, 0),    # orange
+)
+
+
+def _normalize_target_key(name: str) -> str:
+    return " ".join(name.strip().lower().split())
+
+
+def locate(episode, *, perception, method, snapshot_id=None, camera=None, target=None, targets=None, prompt=None, point=None, points=None,
            observations=None, min_score=.2, correspondences=None, fit_table=False):
     """Localization cannot change the frozen scene or advance simulator state."""
+    resolved_snapshot = snapshot_id if isinstance(snapshot_id, str) and snapshot_id.strip() else getattr(episode, "presented_snapshot_id", None)
+    if not isinstance(resolved_snapshot, str) or not resolved_snapshot.strip():
+        raise RequestRejected("snapshot_id is required when no current turn observation has been presented")
+    snapshot_id = resolved_snapshot.strip()
     if target is not None:
         if not isinstance(target, str) or not target.strip():
             raise RequestRejected("target must be a nonempty string when provided")
         target = target.strip()
     resolved_target = target or (prompt.strip() if method == "segment" and isinstance(prompt, str) and prompt.strip() else None)
-    if method in ("pixels", "triangulate") and resolved_target is None:
+    if targets is not None and method != "pixels":
+        raise RequestRejected("targets batch localization is only supported for method=pixels")
+    if method == "triangulate" and resolved_target is None:
         raise RequestRejected("target is required for pixels and triangulate localization")
+    if method == "pixels" and targets is None and resolved_target is None:
+        raise RequestRejected("target is required for single-target pixels localization")
     cameras = {item.name: item for item in episode.description.environment.cameras}
     extended = episode.description.environment.metadata.get("scene_geometry", False)
     if (correspondences is not None or fit_table) and not extended:
@@ -96,7 +118,7 @@ def locate(episode, *, perception, method, snapshot_id, camera=None, target=None
     if method != "triangulate" and (correspondences is not None or fit_table):
         raise RequestRejected("Batch correspondences and plane fitting require triangulate")
     if method == "triangulate":
-        if any(value is not None for value in (camera, prompt, point, points)):
+        if any(value is not None for value in (camera, prompt, point, points, targets)):
             raise RequestRejected("triangulate requires observations only, without single-camera arguments")
         if correspondences is not None:
             if observations is not None or not isinstance(correspondences, list) or not 1 <= len(correspondences) <= 64:
@@ -123,15 +145,20 @@ def locate(episode, *, perception, method, snapshot_id, camera=None, target=None
         raise RequestRejected("Select an available camera for segment or pixels")
     depth_enabled = cameras[camera].has_depth and cameras[camera].has_calibration
     if method == "segment":
-        if points is not None or bool(prompt and prompt.strip()) == (point is not None):
+        if points is not None or targets is not None or bool(prompt and prompt.strip()) == (point is not None):
             raise RequestRejected("segment requires exactly one nonempty prompt or point, and no points")
         if perception is None:
             raise RequestRejected("Segmentation requires a configured SAM service")
     elif method == "pixels":
         if not depth_enabled:
             raise RequestRejected("pixels is unavailable for this camera")
-        if prompt is not None or point is not None or points is None:
-            raise RequestRejected("pixels requires points only")
+        if prompt is not None or point is not None:
+            raise RequestRejected("pixels does not accept prompt or point")
+        if targets is not None:
+            if points is not None or target is not None:
+                raise RequestRejected("Supply either targets or top-level target+points for method=pixels, not both")
+        elif points is None:
+            raise RequestRejected("pixels requires points (with target) or targets")
     else:
         raise RequestRejected("method must be segment, pixels or triangulate")
     manifest = episode.env.snapshot(snapshot_id)
@@ -141,6 +168,59 @@ def locate(episode, *, perception, method, snapshot_id, camera=None, target=None
     common = {"snapshot_id": snapshot_id, "state_version": manifest["state_version"],
               "camera": camera, "method": method, "image_size": image_size(frame.rgb.shape[:2]),
               **({"target": resolved_target} if resolved_target is not None else {})}
+    if method == "pixels" and targets is not None:
+        if not isinstance(targets, list) or not 1 <= len(targets) <= 12:
+            raise RequestRejected("targets must be a list of 1-12 {target, points} items")
+        draw = ImageDraw.Draw(overlay)
+        seen_keys: set[str] = set()
+        results = []
+        legend_parts = []
+        for t_idx, item in enumerate(targets, 1):
+            if not isinstance(item, dict):
+                raise RequestRejected("Each targets entry must be a {target, points} object")
+            item_target = item.get("target")
+            item_points = item.get("points")
+            if not isinstance(item_target, str) or not item_target.strip():
+                raise RequestRejected("Each targets entry requires a nonempty target name")
+            item_target = item_target.strip()
+            norm_key = _normalize_target_key(item_target)
+            if norm_key in seen_keys:
+                raise RequestRejected(f"Duplicate target name in targets batch: {item_target!r}")
+            seen_keys.add(norm_key)
+            if not isinstance(item_points, list) or not 1 <= len(item_points) <= 4:
+                raise RequestRejected(f"Target {item_target!r} requires 1-4 named pixel objects in points")
+            pixels = [row_col(pt, frame.rgb.shape[:2]) for pt in item_points]
+            geometry = geometry_for_model(project_pixels(frame, pixels))
+            label = f"T{t_idx}"
+            color = _BATCH_COLORS[(t_idx - 1) % len(_BATCH_COLORS)]
+            for p_idx, (row, col) in enumerate(pixels, 1):
+                draw.ellipse((col - 4, row - 4, col + 4, row + 4), outline=color, width=2)
+                draw.text((col + 5, row), f"{label}.{p_idx}", fill=color, stroke_width=1, stroke_fill=(0, 0, 0))
+            legend_parts.append(f"{label}={item_target!r}")
+            results.append({
+                "label": label,
+                "target": item_target,
+                "input_pixels": item_points,
+                "geometry": geometry,
+            })
+        buffer = BytesIO()
+        overlay.save(buffer, format="PNG")
+        data = buffer.getvalue()
+        ref = episode.artifacts.put_bytes(data, "image/png")
+        height, width = frame.rgb.shape[:2]
+        caption = (
+            f"locate batch overlay: {', '.join(legend_parts)}, camera={camera!r}, "
+            f"snapshot_id={snapshot_id!r}; width_px={width}, height_px={height}. "
+            "Coordinates use the unchanged source image grid."
+        )
+        payload = {
+            **common,
+            "targets": results,
+            "overlay": {"artifact_id": ref["artifact_id"], "caption": caption},
+            "image_cameras": ["locate_overlay"],
+            "message": "Markers are labeled T1.1, T2.1, ... matching targets[0..N-1] and each target's input_pixels list; x_px is horizontal, y_px is vertical. Depth validity does not verify object identity.",
+        }
+        return ToolOutput(extra=round_physical(payload), images=[ImageAttachment(data, name="locate_overlay", caption=caption)])
     if method == "pixels":
         if not isinstance(points, list) or not 1 <= len(points) <= 4:
             raise RequestRejected("pixels requires 1-4 named pixel objects in points")

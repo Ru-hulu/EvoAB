@@ -121,10 +121,15 @@ editing them changes method behavior.
   maintained state block (required `robot_state` containing immutable Step-0
   `initial_pose` and monotonically updated `now_pose`, plus optional per-object
   `located_objects` keyed by `locate`'s `target` once localization succeeds),
-  plus the latest assistant tool-call batch, every matching receipt and the
-  resulting observations. `robot_state` is seeded from Turn 1 for both entry
-  and delegated roles so arm-reset tasks never need to re-query
-  `view_env_state(step=0)`, adapts to the connected embodiment (`arms`,
+  the latest assistant tool-call batch with every matching receipt and overlay,
+  and a `current_observation` block automatically attaching fresh calibrated RGB
+  images from all episode cameras together with their immutable `snapshot_id`
+  (cached by `state_version` so unchanged scenes cost zero extra renders).
+  `locate` defaults `snapshot_id` to the current turn's presented snapshot and
+  supports batching multiple `{target, points}` entries in a single
+  `method="pixels"` call with one combined overlay. `robot_state` is seeded from
+  Turn 1 for both entry and delegated roles so arm-reset tasks never need to
+  re-query `view_env_state(step=0)`, adapts to the connected embodiment (`arms`,
   optional `base` and `torso`), and updates `now_pose` and `located_objects`
   monotonically by `(state_version, measured_at)` so historical lookups,
   unversioned updates, or failed calls never roll them back. Corrections during

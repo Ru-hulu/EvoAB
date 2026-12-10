@@ -87,7 +87,8 @@ class NativeAgent:
     def run(self, *, prompt, task: str, toolkit, executor, max_turns: int = 50, event_bus=None,
             session_dir: Path | None = None, role: str | None = None, environment=None,
             initial_robot_state: dict[str, Any] | None = None,
-            current_robot_state: dict[str, Any] | None = None) -> AgentResult:
+            current_robot_state: dict[str, Any] | None = None,
+            observation_provider=None) -> AgentResult:
         """Tool calling with only EvoAB's robot tools registered."""
 
         from nanobot.agent.runner import AgentRunner, AgentRunResult, AgentRunSpec
@@ -105,7 +106,8 @@ class NativeAgent:
         started = time.time()
         client = ModelClient(self.preset, reasoning_effort=self.reasoning_effort, control=self.control)
         registry = ToolRegistry()
-        inbox = ImageInbox()
+        suppress = frozenset({"move", "set_gripper", "capture_scene"}) if observation_provider is not None else frozenset()
+        inbox = ImageInbox(suppress_tools=suppress)
         root = Path(session_dir or ".") / "agent"
         hook = RecordingHook(root, role=resolved_role, role_run=role_run, control=self.control)
         for tool in robot_tools(executor, inbox, hook=hook):
@@ -125,6 +127,7 @@ class NativeAgent:
             arm_control_frames=arm_control_frames(environment),
             initial_robot_state=initial_robot_state,
             current_robot_state=current_robot_state,
+            observation_provider=observation_provider,
         )
         session_key = f"evoab:{root.parent.name}"
         spec = AgentRunSpec(

@@ -73,6 +73,43 @@ class SessionAssembly:
     initial_robot_state: dict[str, Any] | None = None
 
 
+def _turn_observation_provider(episode):
+    """Build a per-turn camera observation provider that caches by state_version and records presented_snapshot_id."""
+    if episode is None:
+        return None
+    environment = getattr(getattr(episode, "description", None), "environment", None)
+    cameras = getattr(environment, "cameras", None) or ()
+    if not cameras or not callable(getattr(episode, "observation", None)):
+        return None
+    camera_names = [camera.name for camera in cameras]
+
+    def provide():
+        from evoab.tools.presentation import round_physical
+        from evoab.tools.scene.perception import snapshot_images, snapshot_metadata
+
+        snapshot = None
+        if getattr(episode, "finished", False) or getattr(getattr(episode, "env", None), "uncertain", False):
+            latest = getattr(episode, "latest_snapshot", None)
+            if isinstance(latest, dict) and set(camera_names) <= set(latest.get("cameras") or {}):
+                snapshot = latest
+        else:
+            snapshot = episode.observation(camera_names)
+        if snapshot is None:
+            return None
+        episode.presented_snapshot_id = snapshot["snapshot_id"]
+        images = snapshot_images(episode.env, snapshot, camera_names, mirror=episode.artifact_mirror)
+        metadata = round_physical({
+            "snapshot_id": snapshot["snapshot_id"],
+            "state_version": snapshot["state_version"],
+            "step": (snapshot.get("state") or {}).get("native_steps"),
+            "image_cameras": [image.name for image in images],
+            **snapshot_metadata(snapshot, [image.name for image in images], mirror=episode.artifact_mirror),
+        })
+        return metadata, images
+
+    return provide
+
+
 def _snapshot_robot_state(episode, *, source: str) -> dict[str, Any] | None:
     """Capture an embodiment-adaptive robot_state pose snapshot directly from episode.state."""
     raw_state = getattr(episode, "state", None)
@@ -521,7 +558,8 @@ class Session:
                         prompt=assembly.build_prompt(args.instruction), task=args.instruction,
                         toolkit=assembly.toolkit, executor=assembly.entry_executor, max_turns=args.max_turns,
                         event_bus=self.events, session_dir=assembly.session_dir, environment=environment,
-                        initial_robot_state=assembly.initial_robot_state, current_robot_state=current_robot_state)
+                        initial_robot_state=assembly.initial_robot_state, current_robot_state=current_robot_state,
+                        observation_provider=_turn_observation_provider(episode))
             _log_agent_result(self._agent_result)
         except KeyboardInterrupt as error:
             self.cancel()
@@ -576,7 +614,8 @@ class Session:
                         task=instruction, toolkit=assembly.toolkit, executor=view,
                         max_turns=compiled.role.max_turns, event_bus=self.events, session_dir=run_dir,
                         environment=environment, initial_robot_state=assembly.initial_robot_state,
-                        current_robot_state=role_current_state, announce_finish=False)
+                        current_robot_state=role_current_state,
+                        observation_provider=_turn_observation_provider(episode), announce_finish=False)
         except Exception as error:  # noqa: BLE001 - a failed sub-run is a report, not a crashed episode.
             logger.exception("Role %s failed", role)
             return {"role": role, "act": list(compiled.act), "error": f"{type(error).__name__}: {error}",

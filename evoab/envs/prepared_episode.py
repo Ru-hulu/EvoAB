@@ -39,6 +39,7 @@ class Episode:
         self.artifact_mirror = env.attach_artifact_store(self.artifacts)
         self.task_requirements = ""
         self.latest_snapshot = env.record(0)
+        self.presented_snapshot_id: str | None = None
         self.state = EnvironmentState.model_validate(self.latest_snapshot["state"])
         env.control.observe_state(self.state, description.environment.max_episode_steps)
         self.latest_feedback = None
@@ -134,6 +135,8 @@ class Episode:
             for name in names:
                 frame = snapshot["cameras"].get(name)
                 if frame is None or frame.get("rgb") is None:
+                    return False
+                if descriptors[name].has_depth and frame.get("depth_m") is None:
                     return False
                 if descriptors[name].has_calibration and (
                     frame.get("intrinsic_K") is None or frame.get("T_world_from_optical") is None
