@@ -7,16 +7,11 @@ from pathlib import Path
 from evoab.envs.protocol.hosting import serve_episode as serve_episode
 
 
-def build_simulation_spec(name, *, binding_factory=None):
+def build_simulation_spec(name):
     from evoab.agent.context.prompt import environment_for_model, Prompt, register_prompt_builder
     from evoab.envs.gripper import (
-        DIRECT_TOOL_MODULES, HYBRID_TOOL_MODULES, build_gripper_spec, create_session, validate_gripper_cli,
+        DIRECT_TOOL_MODULES, build_gripper_spec, create_session, validate_gripper_cli,
     )
-
-    def validate(args):
-        validate_gripper_cli(args)
-        if binding_factory is None and args.action_model_url:
-            raise ValueError(f"{name} supports Direct control only")
 
     @register_prompt_builder(name)
     def prompt(context):
@@ -31,12 +26,8 @@ def build_simulation_spec(name, *, binding_factory=None):
             result = result.append(system="Environment description:\n" + environment_for_model(episode.description.environment))
         return result
 
-    def session(context):
-        return create_session(context, binding_factory=binding_factory)
-
-    modules = DIRECT_TOOL_MODULES if binding_factory is None else HYBRID_TOOL_MODULES
-    return build_gripper_spec(name=name, create_session=session, tool_modules=modules,
-                              validate_cli=validate)
+    return build_gripper_spec(name=name, create_session=create_session, tool_modules=DIRECT_TOOL_MODULES,
+                              validate_cli=validate_gripper_cli)
 
 
 def materialized_asset(path: Path) -> bool:

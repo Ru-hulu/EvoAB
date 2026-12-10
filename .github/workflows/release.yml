@@ -103,7 +103,9 @@ jobs:
           uv tool install --python "$(command -v python)" dist/evoab-[0-9]*.whl
           cd "$RUNNER_TEMP"
           "$UV_TOOL_BIN_DIR/evoab" --version
-          "$UV_TOOL_BIN_DIR/evoab" methods validate tools --benchmark libero
+          "$UV_TOOL_BIN_DIR/evoab" benchmarks list --json >/dev/null
+          "$UV_TOOL_BIN_DIR/evoab" robots list >/dev/null
+          "$UV_TOOL_BIN_DIR/evoab" run --help >/dev/null
 
   publish:
     # No push, pull request, tag creation, or default manual run uploads a package.

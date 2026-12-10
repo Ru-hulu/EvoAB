@@ -33,6 +33,7 @@ class EpisodeWire:
         fixture = Environment("libero")
         self.info, self.initial = fixture.info, fixture.initial
         self.initial["state"] = EnvironmentState.model_validate(self.initial["state"]).model_dump(mode="json")
+        self.info.environment.cameras[0].has_depth = False
         self.info.environment.cameras[0].has_calibration = False
         self.artifacts = ArtifactStore(root=None)
         png = io.BytesIO()
@@ -92,8 +93,7 @@ def calls(*tools):
 
 
 FINISH = ("finish", {"status": "success", "summary": "The cup is on the tray."})
-MOVE = ("move", {"max_steps": 1})
-CHUNK = ("emit_eef_actions", {"actions": [[0, 0, 0, 1, 0, 0, 0, 0]] * 3, "note": "Hold position."})
+MOVE = ("move", {"targets": [{"arm": "arm", "pose": [0.05, 0.0, 0.0, 0.0, 0.0, 0.0]}], "max_steps": 1})
 
 
 class Stops(unittest.TestCase):
@@ -135,17 +135,11 @@ class Stops(unittest.TestCase):
 
         self.stack.enter_context(patch("evoab.agent.models.catalog.ModelClient", Client))
 
-    def session(self, method="tools", *, agent=True):
-        session = Session(config(recipe=method, agent=AgentConfig(model="fixture") if agent else None,
+    def session(self, *, agent=True):
+        session = Session(config(agent=AgentConfig(model="fixture") if agent else None,
                                  output_dir=self.root, telemetry="off"))
         self.stack.callback(session.close)
         return session.start()
-
-    def write_recipe(self, roles):
-        path = self.root / "fixture.yaml"
-        path.write_text(json.dumps({"id": "fixture", "label": "Fixture", "roles": roles,
-                                    "loop": {"entry": "main"}}))
-        return str(path)
 
     def test_confirmed_finish_skips_second_call_and_preserves_summary_and_score(self):
         self.responses.append(calls(FINISH, MOVE))
@@ -160,16 +154,6 @@ class Stops(unittest.TestCase):
                          {"task_success": False, "stop_reason": "fixture_verdict"})
         rounds = (result.session_dir / "agent" / "rounds.jsonl").read_text().splitlines()
         self.assertEqual([json.loads(row)["stop_reason"] for row in rounds], ["completion_claimed"])
-
-    def test_code_finish_prevents_next_program(self):
-        code = ("from evoab.agent.act.code import Robot\n"
-                "with Robot() as robot:\n"
-                "    robot.call('finish', status='success', summary='Checked in Python.')")
-        self.responses.append(calls(("run_program", {"code": code}),
-                                    ("run_program", {"code": "raise AssertionError('unexpected program')"})))
-        result = self.session("code").run_agent()
-        self.assertEqual((result.record["agent_message"], len(self.requests)), ("Checked in Python.", 1))
-        self.assertEqual(len(list((result.session_dir / "scratch").glob("program_*.py"))), 1)
 
     def test_native_budget_failure_stops_same_batch(self):
         self.wire.info.environment.max_episode_steps = 1
@@ -194,52 +178,6 @@ class Stops(unittest.TestCase):
         self.assertEqual((len(self.requests), len(self.wire.steps), result.task_success), (1, 1, True))
         self.assertEqual(result.record["stop_reason"], "episode_ended")
 
-    def test_direct_chunk_stops_between_rows(self):
-        self.wire.on_step = lambda: session.cancel()
-        self.responses.append(calls(CHUNK))
-        session = self.session("action")
-        result = session.run_agent()
-        self.assertEqual((len(self.requests), len(self.wire.steps), result.record["stop_reason"]), (1, 1, "cancelled"))
-        record = json.loads((result.session_dir / "direct" / "calls.jsonl").read_text())
-        self.assertEqual((record["horizon"], record["executed"][0]["step"]), (1, 1))
-
-    def test_expired_format_repair_does_not_start_a_request(self):
-        session = self.session("action")
-
-        async def malformed():
-            session._control.deadline = time.monotonic() - 1
-            return LLMResponse(content="Malformed action output.")
-
-        self.responses.append(malformed)
-        result = session.run_agent()
-        self.assertEqual((len(self.requests), self.wire.steps, result.record["stop_reason"]), (1, [], "timeout"))
-
-    def test_mixed_action_stops_between_rows_and_before_next_tool(self):
-        method = self.write_recipe({"main": {"act": ["tools", "action"]}})
-        self.wire.native_end = 1
-        self.responses.append(calls(CHUNK, MOVE))
-        result = self.session(method).run_agent()
-        self.assertEqual((len(self.requests), len(self.wire.steps), result.record["stop_reason"]), (1, 1, "episode_ended"))
-        receipt = json.loads((result.session_dir / "direct" / "calls.jsonl").read_text())
-        self.assertEqual((receipt["horizon"], receipt["stop_reason"]), (1, "episode_ended"))
-
-    def delegate_recipe(self):
-        return self.write_recipe({"main": {"act": ["tools"], "delegates": ["helper"]},
-                                  "helper": {"act": ["tools"]}})
-
-    def test_child_finish_stops_parent(self):
-        self.responses.extend([calls(("delegate_helper", {"instruction": "Check the cup."}), MOVE), calls(FINISH)])
-        result = self.session(self.delegate_recipe()).run_agent()
-        self.assertEqual((len(self.requests), self.wire.steps, result.record["agent_message"]),
-                         (2, [], FINISH[1]["summary"]))
-
-    def test_child_text_returns_control_to_parent(self):
-        self.responses.extend([calls(("delegate_helper", {"instruction": "Check the cup."})),
-                               LLMResponse(content="Found it."), calls(FINISH)])
-        result = self.session(self.delegate_recipe()).run_agent()
-        self.assertEqual((len(self.requests), self.wire.steps, result.record["agent_message"]),
-                         (3, [], FINISH[1]["summary"]))
-
     def test_normal_text_and_nonterminal_progress(self):
         self.responses.extend([calls(MOVE), LLMResponse(content="The next role can continue.")])
         result = self.session().run_agent()
@@ -256,7 +194,7 @@ class Stops(unittest.TestCase):
                 self.assertTrue(release.wait(5))
 
         self.wire.on_step = delay_fourth
-        moving = session.tools.submit("move", {"max_steps": 8})
+        moving = session.tools.submit("set_gripper", {"targets": [{"arm": "arm", "gripper": "open"}], "max_steps": 8})
         try:
             self.assertTrue(fourth.wait(5))
             queued = session.tools.submit(*MOVE)
@@ -281,7 +219,7 @@ class Stops(unittest.TestCase):
             raise TimeoutError("The service accepted the command but its reply was lost.")
 
         self.wire.on_step = disconnect
-        self.responses.append(calls(("move", {"max_steps": 4}), MOVE))
+        self.responses.append(calls(("move", {"targets": [{"arm": "arm", "pose": [0.2, 0.0, 0.0, 0.0, 0.0, 0.0]}], "max_steps": 4}), MOVE))
         result = session.run_agent()
         self.assertEqual((len(self.requests), len(self.wire.steps)), (1, 1))
         self.assertEqual(self.wire.lookups, [self.wire.steps[0]["identity"]["request_id"]])
@@ -298,24 +236,12 @@ class Stops(unittest.TestCase):
         self.assertEqual(result.failure_category, "execution_uncertain")
         self.assertEqual(result.record["pending_request_id"], self.wire.lookups[0])
 
-    def test_mixed_chunk_keeps_lost_row_unknown(self):
-        method = self.write_recipe({"main": {"act": ["tools", "action"]}})
-        session = self.session(method)
-        def disconnect():
-            session.cancel()
-            raise TimeoutError("Lost action chunk receipt")
-        self.wire.on_step = disconnect
-        partial = session.tools.call(*CHUNK)
-        self.assertEqual((partial.action.executed, partial.extra["execution_uncertain"]), ("unknown", True))
-        session.finish()
-        self.assertEqual(self.wire.lookups, [self.wire.steps[0]["identity"]["request_id"]])
-
     def test_deadline_during_multistep_move(self):
         session = self.session()
         def expire():
             session._control.deadline = time.monotonic() - 1
         self.wire.on_step = expire
-        self.responses.append(calls(("move", {"max_steps": 4}), MOVE))
+        self.responses.append(calls(("move", {"targets": [{"arm": "arm", "pose": [0.2, 0.0, 0.0, 0.0, 0.0, 0.0]}], "max_steps": 4}), MOVE))
         result = session.run_agent()
         self.assertEqual((len(self.requests), len(self.wire.steps), result.record["stop_reason"]), (1, 1, "timeout"))
 

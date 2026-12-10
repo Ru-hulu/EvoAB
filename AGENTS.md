@@ -23,16 +23,16 @@ families are examples of this architecture, not a closed list of allowed tools.
 
 | Layer | Responsibility |
 |---|---|
-| `cli.py`, `config.py`, `session.py` | Resolve configuration and assemble/own the run lifecycle |
-| `recipe/`, `methods/` | Recipes (roles, `act`, delegation, loops), their compilation, the method library (tools, code, action) and graphs |
-| `agent/` | The built-in agent: `loop.py` runs the model over a role's calls; `act/` the three ways of acting (`code/`: run_program and bridge, `action/`: chunk representations, the action tool and the stateless loop); `context/` prompts; `models/` presets; `memory/` experience; `team/` roles and delegation |
-| `tools/` | Define model-visible tool schemas, handlers, orchestration, feedback and resource requirements |
-| `runtime/` | Schedule tool work, enforce resource exclusion and manage background jobs |
-| `envs/` | Adapt native environments (one package per benchmark) and compose tool families; `protocol/` the environment service contract and client, `observation/` observation collection, `docker/` container setup and start |
-| `servers/` | User-run actor, perception and session verification services, including their contracts, clients and hosts |
-| `records/` | Run artifacts, telemetry and shared events |
-| `apps/` | Console, Studio, replay and workbench commands: present state and route user intent through session interfaces |
-| `resources/` | Package robot-facing prompts and runtime skills |
+| `cli.py`, `config.py`, `session.py` | Resolve configuration and assemble/own the single-agent run lifecycle |
+| `agent/` | The built-in tool-calling agent: `loop.py` runs the model over robot tools; `context/` prompt and per-turn state/observation assembly; `models/` presets and client |
+| `tools/` | Define model-visible tool schemas, handlers, orchestration, feedback and resource requirements (`gripper`, `scene`, `episode`, `@tool`) |
+| `runtime/` | Schedule tool work, enforce resource exclusion and manage episode stop control |
+| `envs/` | Adapt native simulation benchmarks (`libero`, `libero_pro`, `calvin`, `custom`) and compose shared tool modules; `protocol/` the environment HTTP v4 contract and client, `observation/toolpackage/` optional enhancement proxy, `docker/` container setup and start |
+| `embody/` | Robot targets, uniform System 0 runtime (`runtime/`), sim/hardware drivers and kinematics |
+| `servers/` | Optional user-run perception (SAM3) and session verification services |
+| `records/` | Run artifacts, telemetry and shared events (`trajectory.jsonl`) |
+| `apps/workbench/` | CLI utilities for `models`, `images`, `benchmarks`, `robots`, `runs`, `usage` and `settings` |
+| `resources/` | Package robot-facing runtime prompts |
 
 - To add or reproduce a method, write a recipe over the three ways of acting with
   the connected episode's tools; follow [the add-method skill](docs/agent_skills/add-evoab-method/SKILL.md).

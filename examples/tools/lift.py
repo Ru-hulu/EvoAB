@@ -1,6 +1,6 @@
 """Example user tools.
 
-Run with --set inputs.tools_file=examples/tools/lift.py to register both functions.
+Run with --tools-file examples/tools/lift.py to register both functions.
 """
 from evoab import tool
 from evoab.tools.gripper.pose import quaternion_to_rpy

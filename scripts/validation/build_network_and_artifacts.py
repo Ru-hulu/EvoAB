@@ -14,7 +14,6 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from evoab.apps.web.archive import ArchivedSnapshots
 from evoab.apps.workbench import launcher
 from evoab.apps.workbench.service import Workbench
 from evoab.cli import build_parser
@@ -299,42 +298,6 @@ class ArtifactLayoutTests(unittest.TestCase):
                 self.assertTrue(img_path.is_file())
             finally:
                 store.close()
-
-    def test_archived_snapshots_reads_flat_environment_store(self):
-        with TemporaryDirectory() as directory:
-            run_dir = Path(directory) / "run_001"
-            env_dir = run_dir / "environment"
-            store = ArtifactStore(env_dir)
-            try:
-                png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
-                img_ref = store.put_bytes(png, "image/png")
-                store.local_path(img_ref["artifact_id"])
-                snap_ref = store.put_json({
-                    "artifact_type": "environment_snapshot",
-                    "schema_version": 2,
-                    "episode_id": "ep-1",
-                    "sampled_step": 0,
-                    "captured_at": 1.0,
-                    "cameras": {"front": {"rgb": img_ref}},
-                })
-                store.local_path(snap_ref["artifact_id"])
-            finally:
-                store.close()
-
-            self.assertTrue((env_dir / "images").is_dir())
-            self.assertTrue((env_dir / "artifacts").is_dir())
-            self.assertFalse((env_dir / "artifacts" / "artifacts").exists())
-
-            archive = ArchivedSnapshots(run_dir)
-            archive.load(
-                events=[],
-                identity={"episode_id": "ep-1", "environment": {"metadata": {"image_recording_stride": 8}}},
-            )
-            self.assertEqual(len(archive.records), 1)
-            key = archive.records[0]["cameras"]["front"]["path"]
-            resolved = archive.path(key)
-            self.assertIsNotNone(resolved)
-            self.assertEqual(resolved.parent, env_dir / "images")
 
 
 if __name__ == "__main__":

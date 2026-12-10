@@ -22,7 +22,6 @@ SOURCE_SUFFIXES = {'.py', '.md', '.toml', '.json', '.sh', '.txt', '.png', '.pdf'
                    '.yaml', '.cpp', '.hpp', '.h', '.msg', '.srv', '.xml', '.sdf'}
 # Files without a suffix that travel with vendored native sources.
 SOURCE_NAMES = {'UPSTREAM_LICENSE', 'LICENSE', 'NOTICE', 'SHA256SUMS', 'Dockerfile'}
-STUDIO_MODEL_ASSETS = Path('evoab/apps/studio/static/model-assets')
 
 
 def public_files(root: Path) -> dict[str, bytes]:
@@ -32,8 +31,7 @@ def public_files(root: Path) -> dict[str, bytes]:
             if not path.is_file() or '__pycache__' in path.parts:
                 continue
             relative = path.relative_to(root)
-            studio_bundle = relative.parent == STUDIO_MODEL_ASSETS and path.suffix == '.gz'
-            if path.suffix in SOURCE_SUFFIXES or path.name in SOURCE_NAMES or studio_bundle:
+            if path.suffix in SOURCE_SUFFIXES or path.name in SOURCE_NAMES:
                 files[relative.as_posix()] = path.read_bytes()
     return files
 

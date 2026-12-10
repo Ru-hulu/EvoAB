@@ -16,8 +16,8 @@ TRAJECTORY = "trajectory.jsonl"
 OUTCOME_FIELDS = ("task_success", "accepted", "failure_category")
 CONFIG_FIELDS = (
     "integration", "agent_backend", "model", "task", "instruction", "tool_return_mode",
-    "resource_scheduling", "observation_profile", "recipe", "act", "tool_style", "tool_modules",
-    "roles", "experience_dir", "max_turns", "episode_timeout_s", "reasoning_effort", "telemetry",
+    "resource_scheduling", "tool_style", "tool_modules",
+    "max_turns", "episode_timeout_s", "reasoning_effort", "telemetry",
 )
 EVENT_LABELS = {
     "SessionOpened": "Session Opened",

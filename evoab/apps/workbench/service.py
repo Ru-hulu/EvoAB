@@ -23,15 +23,15 @@ from evoab.agent.loop import agent_launch
 from evoab.agent.models.contracts import PresetCompatibilityError
 from evoab.embody import ROBOT_BACKENDS
 from evoab.apps.workbench.build import build_info
-from evoab.apps.workbench import benchmarks, direct_trace, jobs, trace
+from evoab.apps.workbench import benchmarks, jobs, trace
 from evoab.apps.workbench.launcher import (
-    REASONING_EFFORTS, LaunchRequest, launch, methods, resolve_selection, validate,
+    REASONING_EFFORTS, LaunchRequest, launch, resolve_selection, validate,
 )
 from evoab.apps.workbench.runs import STUDIO_DIR, load_launches, run_directories, scan_runs, usage_totals
 from evoab.records import default_runs_root
 
 # Launch defaults, remembered from the last launch.
-SETTING_KEYS = ("default_model", "default_effort", "default_method", "default_agent", "image_import_dir")
+SETTING_KEYS = ("default_model", "default_effort", "image_import_dir")
 
 
 class WorkbenchError(Exception):
@@ -94,8 +94,6 @@ class Workbench:
                 # Raised before writing, so an invalid path never replaces the saved one.
                 raise Invalid(str(error)) from error
         current = self.settings()
-        if "default_method" in changes and "default_agent" not in changes:
-            current["default_agent"] = None
         current.update(changes)
         path = self.settings_path()
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -107,65 +105,12 @@ class Workbench:
             "runs_root": str(self.runs_root),
             "build": build_info(),
             "reasoning_efforts": REASONING_EFFORTS,
-            "methods": methods(),
             "robots": [{"robot": t.robot, "backend": t.backend, "integration": t.integration, "physical": t.physical}
                        for t in ROBOT_BACKENDS.values()],
             "settings": self.settings(),
         }
 
-    # -- methods --------------------------------------------------------------
-
-    def methods(self, integration: str | None = None) -> list[dict[str, Any]]:
-        try:
-            return list(methods(integration))
-        except ValueError as error:
-            raise NotFound(str(error)) from error
-
-    def method(self, method_id: str) -> dict[str, Any]:
-        """One method with its reproduction card and recipe text."""
-        from evoab.recipe.methods import get_method
-        from evoab.recipe.schema import recipe_document
-        if not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", method_id):
-            raise NotFound("unknown method")
-        try:
-            entry = get_method(method_id)
-        except ValueError as error:
-            raise NotFound(str(error)) from error
-        summary = next((m for m in methods() if m["id"] == method_id), {})
-        return {**summary, "card": entry.card, "recipe": recipe_document(entry.recipe)}
-
-    def components(self, integration: str | None = None) -> dict[str, Any]:
-        from evoab.recipe.components import catalog
-        try:
-            return catalog(integration)
-        except ValueError as error:
-            raise NotFound(str(error)) from error
-
-    def run_graph(self, run_id: str) -> dict[str, Any]:
-        """The recipe a run used, as a graph annotated with executed tool calls."""
-        from evoab.recipe.graph import recorded_graph
-        run_dir = self.run_dir(run_id)
-        try:
-            recorded = json.loads((run_dir / "recipe.json").read_text(encoding="utf-8"))
-            graph = recorded_graph(recorded, run_dir)
-        except (OSError, ValueError, KeyError) as error:
-            raise NotFound("this run has no recorded recipe") from error
-        graph["overrides"] = recorded.get("overrides") or {}
-        return graph
-
     # -- benchmarks -----------------------------------------------------------
-
-    def team_preview(self, integration: str, payload: dict, *, graph: bool = False) -> dict:
-        from evoab.recipe.graph import recipe_graph
-        from evoab.apps.workbench.launcher import resolve_run_recipe
-        try:
-            request = LaunchRequest(integration, "", "", "", method=payload["method"],
-                                    agent=payload.get("agent"), team=payload["team"])
-            request, method, _ = resolve_selection(request)
-            recipe = resolve_run_recipe(request, method)
-            return recipe_graph(recipe) if graph else recipe.model_dump(mode="json", exclude_defaults=True)
-        except (KeyError, ValueError, TypeError) as error:
-            raise Invalid(str(error)) from error
 
     def benchmarks(self) -> list[dict[str, Any]]:
         return benchmarks.overview(self.runs_root)
@@ -432,7 +377,7 @@ class Workbench:
             raise Invalid(str(error)) from error
         with admission:
             try:
-                request, _, _ = resolve_selection(request)
+                request, _ = resolve_selection(request)
                 task = validate(request)
             except (TypeError, ValueError) as error:
                 raise Invalid(str(error)) from error
@@ -442,10 +387,9 @@ class Workbench:
                 launch_id = launch(request, task, self.runs_root, episode_fd=episode_fd)
         with _admission:
             try:
-                self.update_settings({"default_model": request.model, "default_effort": request.reasoning_effort,
-                                      "default_method": request.method, "default_agent": request.agent})
+                self.update_settings({"default_model": request.model, "default_effort": request.reasoning_effort})
             except OSError as error:
-                logging.getLogger(__name__).warning("Run %s started; could not save Studio defaults: %s", launch_id, error)
+                logging.getLogger(__name__).warning("Run %s started; could not save defaults: %s", launch_id, error)
         return {"launch_id": launch_id, "short_id": launch_id.rsplit("_", 1)[-1], "request": asdict(request)}
 
     def _launch_record(self, launch_id: str) -> dict[str, Any]:
@@ -483,14 +427,12 @@ class Workbench:
 
     def trace(self, run_id: str) -> dict[str, Any]:
         run_dir = self.run_dir(run_id)
-        return direct_trace.build(run_dir) if direct_trace.is_direct(run_dir) else trace.build_trace(run_dir)
+        return trace.build_trace(run_dir)
 
     def round(self, run_id: str, index: int) -> dict[str, Any]:
-        """One model round (agent runs) or one inference (Direct runs), 0-based."""
+        """One model round, 0-based."""
         run_dir = self.run_dir(run_id)
         try:
-            if direct_trace.is_direct(run_dir):
-                return direct_trace.call_detail(run_dir, index + 1)
             return trace.round_detail(run_dir, index)
         except IndexError as error:
             raise NotFound("unknown round") from error

@@ -12,7 +12,7 @@ from unittest.mock import patch
 from PIL import Image
 
 from evoab.apps.workbench import cli as wb_cli
-from evoab.apps.workbench import direct_trace, launcher, runs, service, trace
+from evoab.apps.workbench import launcher, runs, service, trace
 
 
 class StudioWorkbenchTests(unittest.TestCase):
@@ -23,16 +23,6 @@ class StudioWorkbenchTests(unittest.TestCase):
             "embodiment": "Panda",
             "instruction": "Pick up the black bowl and place it on the plate",
             "max_steps": 220,
-        }
-        fake_method = {
-            "id": "tools",
-            "label": "Tools",
-            "agent": "native",
-            "fixed_effort": None,
-            "act": ["tools"],
-            "roles": ["main"],
-            "stateless": False,
-            "agents": [{"id": "native"}],
         }
         fake_agent = SimpleNamespace(
             cli_flags=(),
@@ -49,18 +39,16 @@ class StudioWorkbenchTests(unittest.TestCase):
             instruction="  Move the black bowl 8 cm right of the plate  ",
         )
         with (
-            patch.object(launcher, "methods", return_value=(fake_method,)),
             patch.object(launcher, "agent_launch", return_value=fake_agent),
             patch.object(launcher.benchmarks, "launch_target", return_value=("libero_spatial", "pick_bowl")),
             patch.object(launcher.benchmarks, "task_info", return_value=task),
-            patch.object(launcher, "resolve_run_recipe", return_value=SimpleNamespace(entry=SimpleNamespace(brain=SimpleNamespace(model_preset=None)), roles={})),
             patch("evoab.agent.models.catalog.presets", return_value=[{"name": "demo-preset"}]),
         ):
             resolved = launcher.validate(req_custom)
             self.assertEqual(resolved["task"], task["task"])
 
             # Still reject external episode fields on managed benchmarks.
-            with self.assertRaisesRegex(ValueError, "managed Docker containers"):
+            with self.assertRaisesRegex(ValueError, "Docker containers"):
                 launcher.validate(launcher.LaunchRequest(
                     integration="libero", profile="default", task=task["task"],
                     model="demo-preset", env_url="http://127.0.0.1:9999",
@@ -162,55 +150,10 @@ class StudioWorkbenchTests(unittest.TestCase):
             self.assertEqual(summary["default_instruction"], "Pick up the black bowl and place it on the plate")
             self.assertEqual(summary["instruction"], "Move the black bowl right of the plate")
 
-    def test_sampled_images_and_telemetry_in_direct_and_agent_traces(self):
+    def test_sampled_images_and_telemetry_in_agent_traces(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            # 1) Direct run with stride-sampled images (direct/frames.jsonl has empty images).
-            d_run = root / "libero_pro_1796000001_11112222"
-            (d_run / "direct").mkdir(parents=True)
-            (d_run / "environment" / "images").mkdir(parents=True)
-            img_a = d_run / "environment" / "images" / "agentview_0.png"
-            img_w = d_run / "environment" / "images" / "wrist_0.png"
-            Image.new("RGB", (32, 32), (20, 40, 60)).save(img_a)
-            Image.new("RGB", (32, 32), (60, 40, 20)).save(img_w)
-            (d_run / "direct" / "policy.json").write_text(json.dumps({
-                "instruction": "Custom direct task",
-                "control_hz": 20.0,
-                "max_episode_steps": 220,
-                "cameras": ["agentview", "wrist"],
-            }), encoding="utf-8")
-            (d_run / "deployment.json").write_text(json.dumps({
-                "image": "evoab/libero-pro:env-abc123",
-                "runtime": "libero_pro",
-            }), encoding="utf-8")
-            (d_run / "direct" / "frames.jsonl").write_text(
-                json.dumps({"step": 0, "captured_at": 100.0, "proprio": {"ee_pos": [0.1, 0.2, 0.3], "gripper_closure": 0.0}, "images": {}}) + "\n"
-                + json.dumps({"step": 1, "captured_at": 100.05, "proprio": {"ee_pos": [0.11, 0.2, 0.3], "gripper_closure": 0.1}, "images": {}}) + "\n",
-                encoding="utf-8",
-            )
-            (d_run / "trajectory.jsonl").write_text(json.dumps({
-                "type": "observation_sampled",
-                "native_step": 0,
-                "captured_at": 100.0,
-                "snapshot_ref": str(d_run / "environment" / "artifacts" / "snap_0.json"),
-                "image_paths": {
-                    # Real managed runs record absolute paths in observation_sampled; trace must normalize them.
-                    "agentview": str(img_a),
-                    "wrist": "environment/images/wrist_0.png",
-                },
-            }) + "\n", encoding="utf-8")
-
-            d_trace = direct_trace.build(d_run)
-            self.assertEqual(d_trace["frames"][0]["images"]["agentview"], "environment/images/agentview_0.png")
-            self.assertEqual(d_trace["frames"][1]["images"], {})
-            self.assertEqual(d_trace["deployment"]["image"], "evoab/libero-pro:env-abc123")
-            self.assertIn("reasoning_tokens", d_trace["totals"])
-            self.assertIn("cached_input_tokens", d_trace["totals"])
-            self.assertEqual(trace.run_file(d_run, "environment/images/agentview_0.png"), img_a)
-            with self.assertRaises(PermissionError):
-                trace.run_file(d_run, "../secret.png")
-
-            # 2) Agent run with sampled frames & snapshot proprioception (no monitor_frames.jsonl).
+            # Agent run with sampled frames & snapshot proprioception (no monitor_frames.jsonl).
             a_run = root / "libero_1796000002_33334444"
             (a_run / "environment" / "images").mkdir(parents=True)
             (a_run / "environment" / "artifacts").mkdir(parents=True)
@@ -586,21 +529,6 @@ class StudioWorkbenchTests(unittest.TestCase):
                 )
             self.assertEqual(res2.exit_code, 1)
             self.assertEqual(res2.record["verification"]["status"], "failed")
-
-    def test_studio_serves_v2_shell_and_static_assets(self):
-        from fastapi.testclient import TestClient
-        from evoab.apps.studio.server import create_app
-
-        with TemporaryDirectory() as tmp:
-            app = create_app(Path(tmp))
-            with TestClient(app) as client:
-                home = client.get("/")
-                self.assertEqual(home.status_code, 200)
-                for asset in ("studio.css", "steps.js", "stage.js", "app.js"):
-                    self.assertIn(f"/static/{asset}?v=", home.text)
-                    res = client.get(f"/static/{asset}")
-                    self.assertEqual(res.status_code, 200, asset)
-                self.assertEqual(client.get("/static/layout.css").status_code, 200)
 
 
 if __name__ == "__main__":

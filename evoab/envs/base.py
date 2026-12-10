@@ -51,8 +51,6 @@ class IntegrationSpec:
     add_cli_args: Callable[[argparse.ArgumentParser], None] = _add_no_cli_args
     # Providers this integration can bind to a connected episode.
     tool_modules: tuple[ToolModule, ...] = ()
-    # Method used when a run names no recipe (see evoab/methods/).
-    default_recipe: str = "tools"
     validate_cli: Callable[[Any], None] = _validate_no_cli_args
     allow_automatic_retry: bool = True
     # Execution mode used when the run does not choose one (see execution.EXECUTION_MODES).
@@ -105,9 +103,6 @@ class IntegrationSession(Protocol):
     def episode(self) -> Any: ...
 
     def task_succeeded(self) -> bool | None: ...
-
-    @property
-    def action_model_name(self) -> str | None: ...
 
     def start(self) -> None: ...
 

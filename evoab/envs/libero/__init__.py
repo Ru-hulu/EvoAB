@@ -1,4 +1,4 @@
-"""Original LIBERO with shared motion and policy tools."""
+"""Original LIBERO with shared motion and scene tools."""
 from evoab.envs.gripper import GripperOptions, add_gripper_cli_args
 
 
@@ -14,9 +14,8 @@ def add_cli_args(parser):
 
 def get_integration_spec():
     from evoab.envs.simulation import build_simulation_spec
-    from .action_binding import create_binding
 
-    spec = build_simulation_spec("libero", binding_factory=create_binding)
+    spec = build_simulation_spec("libero")
     spec.add_cli_args = add_cli_args
     spec.config_model = LiberoOptions
     spec.deployment_module = "evoab.envs.libero.deployment"

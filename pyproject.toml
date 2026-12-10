@@ -59,10 +59,7 @@ namespaces = false
 
 [tool.setuptools.package-data]
 "evoab.embody.openarm" = ["*.toml", "Dockerfile", "*.sdf"]
-"evoab.apps.web" = ["static/*.html", "static/*.js", "static/*.css"]
-"evoab.apps.studio" = ["static/*.html", "static/*.js", "static/*.css", "static/model-assets/*", "static/*.txt"]
 "evoab" = ["py.typed"]
-"evoab.methods" = ["*/method.yaml", "*/CARD.md", "*/prompts/*.md"]
 "evoab.resources" = ["prompts/**/*.md"]
 "evoab.envs.libero" = ["deployment.toml", "container.toml"]
 "evoab.envs.libero_pro" = ["deployment.toml", "container.toml", "previews/sources.json", "previews/NOTICE", "previews/LICENSE"]
