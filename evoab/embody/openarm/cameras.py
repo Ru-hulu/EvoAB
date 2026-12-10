@@ -15,7 +15,7 @@ from evoab.envs.protocol.snapshots import CameraFrame
 
 
 class OpenArmCameraConfig(BaseModel):
-    """Configuration for one physical RGB camera attached to the OpenArm host."""
+    """Configuration for one physical RGB(-D) camera attached to the OpenArm host."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -27,6 +27,8 @@ class OpenArmCameraConfig(BaseModel):
     width: int = Field(default=640, ge=160)
     height: int = Field(default=480, ge=120)
     fps: int = Field(default=30, ge=1, le=120)
+    enable_depth: bool = False
+    extrinsic_arm_from_optical: list[list[float]] | None = None
 
 
 class _OpenCVCamera:
@@ -34,7 +36,10 @@ class _OpenCVCamera:
         import cv2
 
         self._cv2 = cv2
-        self._cap = cv2.VideoCapture(config.device_index)
+        backend = getattr(cv2, "CAP_V4L2", cv2.CAP_ANY)
+        self._cap = cv2.VideoCapture(config.device_index, backend)
+        if not self._cap.isOpened():
+            self._cap = cv2.VideoCapture(config.device_index)
         if not self._cap.isOpened():
             raise RuntimeError(f"Failed to open OpenCV camera device {config.device_index}")
         self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, config.width)
@@ -57,17 +62,35 @@ class _ZedCamera:
         import pyzed.sl as sl
 
         self._sl = sl
+        self._enable_depth = config.enable_depth
         self._zed = sl.Camera()
         params = sl.InitParameters()
         params.camera_fps = config.fps
-        params.depth_mode = sl.DEPTH_MODE.NONE
+        params.coordinate_units = sl.UNIT.METER
+        params.depth_mode = sl.DEPTH_MODE.ULTRA if config.enable_depth else sl.DEPTH_MODE.NONE
         if config.serial_number is not None:
             params.set_from_serial_number(config.serial_number)
         status = self._zed.open(params)
         if status != sl.ERROR_CODE.SUCCESS:
             raise RuntimeError(f"Failed to open Stereolabs ZED camera: {status}")
         self._image = sl.Mat()
+        self._depth = sl.Mat() if config.enable_depth else None
         self._runtime = sl.RuntimeParameters()
+
+        # Read factory left-camera intrinsics; attach calibration only when extrinsic is also configured.
+        calib = self._zed.get_camera_information().camera_configuration.calibration_parameters.left_cam
+        self._K = np.array(
+            [[calib.fx, 0.0, calib.cx], [0.0, calib.fy, calib.cy], [0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+        self._T = (
+            np.array(config.extrinsic_arm_from_optical, dtype=np.float64)
+            if config.extrinsic_arm_from_optical is not None
+            else None
+        )
+        if self._T is not None and self._T.shape != (4, 4):
+            self._zed.close()
+            raise ValueError("extrinsic_arm_from_optical must be a 4x4 matrix")
 
     def read(self) -> CameraFrame:
         status = self._zed.grab(self._runtime)
@@ -76,7 +99,16 @@ class _ZedCamera:
         self._zed.retrieve_image(self._image, self._sl.VIEW.LEFT)
         bgra = self._image.get_data()
         rgb = np.ascontiguousarray(bgra[:, :, :3][:, :, ::-1])
-        return CameraFrame(rgb=rgb)
+        depth_m = None
+        if self._enable_depth and self._depth is not None:
+            self._zed.retrieve_measure(self._depth, self._sl.MEASURE.DEPTH)
+            raw_depth = np.array(self._depth.get_data(), dtype=np.float32, copy=True)
+            invalid = ~np.isfinite(raw_depth) | (raw_depth <= 0.0) | (raw_depth > 20.0)
+            raw_depth[invalid] = np.nan
+            depth_m = raw_depth
+        if self._T is not None:
+            return CameraFrame(rgb=rgb, depth_m=depth_m, intrinsic_K=self._K, T_world_from_optical=self._T)
+        return CameraFrame(rgb=rgb, depth_m=depth_m)
 
     def close(self) -> None:
         self._zed.close()
@@ -101,7 +133,12 @@ class OpenArmCameraDriver:
 
     def describe(self) -> list[CameraDescription]:
         return [
-            CameraDescription(name=cfg.name, role=cfg.role, has_depth=False, has_calibration=False)
+            CameraDescription(
+                name=cfg.name,
+                role=cfg.role,
+                has_depth=cfg.enable_depth,
+                has_calibration=(cfg.backend == "zed" and cfg.extrinsic_arm_from_optical is not None),
+            )
             for cfg in self._configs
         ]
 
