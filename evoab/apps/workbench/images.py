@@ -73,9 +73,8 @@ def _check(args) -> None:
 
 def _rows() -> list[dict]:
     from evoab.apps.workbench.benchmarks import overview
-    from evoab.records import default_runs_root
     rows = []
-    for item in overview(default_runs_root()):
+    for item in overview():
         for profile in item["profiles"]:
             name = item["integration"] if item["integration"] != "custom" else profile["profile"]
             rows.append({"benchmark": name, "status": profile["status"], "image": profile.get("image"),
@@ -98,23 +97,23 @@ def _list(args) -> None:
 
 
 def _remove(args) -> None:
-    from evoab.apps.workbench import Workbench
+    from evoab.apps.workbench.benchmarks import uninstall
     from evoab.envs import resolve_benchmark
     integration, manifest = resolve_benchmark(args.benchmark)
-    result = Workbench().uninstall(integration, manifest or "default")
+    result = uninstall(integration, manifest or "default")
     print(f"{args.benchmark}: image {result.get('image_action', 'removed')}, record removed")
 
 
 def main(argv: list[str]) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    from evoab.apps.workbench import WorkbenchError
+    from evoab.envs.docker import container
     handler = {"pull": _pull, "check": _check, "list": _list, "rm": _remove}[args.action]
     try:
         handler(args)
     except KeyboardInterrupt:
         return 130
-    except (ValueError, OSError, RuntimeError, TimeoutError, WorkbenchError) as error:
+    except (ValueError, OSError, RuntimeError, TimeoutError, container.ContainerError, container.RuntimeInUse) as error:
         print(f"evoab images {args.action}: {error}", file=sys.stderr)
         return 1
     return 0

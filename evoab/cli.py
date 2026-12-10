@@ -20,11 +20,8 @@ from evoab.records import default_runs_root
 
 
 WORKBENCH_COMMANDS = {
-    "runs": "List, launch, trace and stop runs",
     "models": "Model providers and presets",
     "benchmarks": "List benchmarks and their tasks",
-    "usage": "Token usage by API and model",
-    "settings": "Show or change saved CLI defaults",
 }
 
 
@@ -127,12 +124,6 @@ def build_parser(integration_spec=None) -> argparse.ArgumentParser:
                           help="HTTP(S) address of an already prepared episode service")
     services.add_argument("--sam3-url", dest="sam3_url",
                           help="Address of a running SAM3 service for object segmentation with locate")
-    services.add_argument(
-        "--obs-pipeline",
-        dest="obs_pipeline",
-        metavar="PATH",
-        help="Path to an external observation enhancement pipeline YAML/JSON (or EVOAB_OBS_PIPELINE)",
-    )
     output = common.add_argument_group("Output and diagnostics")
     output.add_argument("--output-dir", help="Where the run directory is created (default: $EVOAB_RUNS_ROOT or ~/evoab-runs)")
     output.add_argument(
@@ -176,13 +167,6 @@ def build_parser(integration_spec=None) -> argparse.ArgumentParser:
         allow_abbrev=False,
     )
     _add_doctor_arguments(doctor)
-    from evoab.envs.observation.toolpackage.cli import add_ob_proxy_arguments
-    ob_proxy = subparsers.add_parser(
-        "ob-proxy",
-        help="Run a standalone observation-enhancement proxy in front of an environment service",
-        allow_abbrev=False,
-    )
-    add_ob_proxy_arguments(ob_proxy)
     deploy = subparsers.add_parser("deploy", help="Run a prepared environment container in the foreground",
                                    allow_abbrev=False)
     kinds = deploy.add_subparsers(dest="service", required=True)
@@ -211,9 +195,6 @@ def main(argv=None, *, _supervised=False) -> None:
     # it needs no integration, model or credential and must not import runtimes.
     if argv and argv[0] == "doctor":
         raise SystemExit(_run_doctor(argv[1:]))
-    if argv and argv[0] == "ob-proxy":
-        from evoab.envs.observation.toolpackage.cli import main as ob_proxy_main
-        raise SystemExit(ob_proxy_main(argv[1:]))
     if argv and argv[0] == "robots":
         from evoab.apps.workbench.robots import main as robots_main
         return robots_main(argv[1:])

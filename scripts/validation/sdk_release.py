@@ -83,7 +83,8 @@ clean = SessionConfig(benchmark='libero_pro', env_url='http://127.0.0.1:18760', 
 assert clean.tool_style == 'compact'
 for removed in ('evoab.recipe', 'evoab.methods', 'evoab.agent.act', 'evoab.agent.team',
                 'evoab.agent.memory', 'evoab.servers.mcp', 'evoab.servers.actor',
-                'evoab.tools.hybrid', 'evoab.tools.observation', 'evoab.apps.studio', 'evoab.apps.web'):
+                'evoab.tools.hybrid', 'evoab.tools.observation', 'evoab.apps.studio', 'evoab.apps.web',
+                'evoab.envs.observation', 'evoab.apps.workbench.trace', 'evoab.apps.workbench.service'):
     assert find_spec(removed) is None, removed
 for name in ('robodojo', 'robotwin', 'libero_plus', 'metaworld'):
     assert find_spec(f'evoab.envs.{name}') is None, name

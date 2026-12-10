@@ -51,7 +51,6 @@ class SessionAssembly:
     telemetry: TelemetrySession
     allow_automatic_retry: bool = True
     entry_executor: ToolExecutor | None = None
-    obs_proxy: Any | None = None
     initial_robot_state: dict[str, Any] | None = None
 
 
@@ -117,7 +116,6 @@ def assemble_session(args, *, control: EpisodeControl | None = None) -> SessionA
     control = control if control is not None else EpisodeControl()
     session = None
     executor = None
-    obs_proxy = None
     output_dir = args.output_dir
     session_id = (
         f"{args.integration}_{args.agent_backend or 'tools'}_{int(time.time())}_{uuid4().hex[:8]}"
@@ -137,20 +135,6 @@ def assemble_session(args, *, control: EpisodeControl | None = None) -> SessionA
         if getattr(args, "tools_file", None):
             from evoab.envs.episode_tools import USER_TOOLS_MODULE
             modules = (*modules, USER_TOOLS_MODULE)
-        if getattr(args, "obs_pipeline", None) and not getattr(args, "_obs_proxied", False):
-            from evoab.envs.observation.toolpackage import ObservationProxyServer, load_pipeline_config
-
-            obs_proxy = ObservationProxyServer(
-                upstream_url=args.env_url,
-                config=load_pipeline_config(args.obs_pipeline),
-                archive_dir=session_dir / "obs_toolpackage",
-                accounting_dir=session_dir,
-                default_sam3_url=getattr(args, "sam3_url", None),
-            )
-            obs_proxy.start()
-            args._upstream_env_url = args.env_url
-            args.env_url = obs_proxy.url
-            args._obs_proxied = True
         session = integration_spec.create_session(
             IntegrationContext(
                 args=args,
@@ -272,12 +256,11 @@ def assemble_session(args, *, control: EpisodeControl | None = None) -> SessionA
             telemetry=telemetry,
             allow_automatic_retry=integration_spec.allow_automatic_retry,
             entry_executor=entry_executor,
-            obs_proxy=obs_proxy,
             initial_robot_state=_snapshot_robot_state(session.episode, source="initial"),
         )
     except BaseException as exc:
         # Stop producers and finish persistence before publishing even a failed startup.
-        for resource in (executor, session, obs_proxy, telemetry):
+        for resource in (executor, session, telemetry):
             close_resource(resource)
         artifact_storage = finish_artifacts(artifacts)
         try:
@@ -489,7 +472,7 @@ class Session:
                 ready_at=self._ready_at, agent_started_at=self._agent_started_at, bus=self.events,
             )
         finally:
-            for resource in (self._agent, assembly.integration_session, assembly.obs_proxy, assembly.telemetry):
+            for resource in (self._agent, assembly.integration_session, assembly.telemetry):
                 close_resource(resource)
         if pending_job is not None and self.result is not None:
             self.result = _run_post_seal_verification(

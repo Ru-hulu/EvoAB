@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Further prune optional proxy and Studio-leftover workbench layers:
+  - Removed `evoab/envs/observation/` (`toolpackage/` proxy, SAM3/FoundationPose
+    rendering plugins), `examples/observation/`, `evoab ob-proxy`, and
+    `--obs-pipeline` / `SessionConfig.obs_pipeline`.
+  - Removed Studio-leftover workbench modules (`evoab/apps/workbench/{trace,runs,service,launcher,jobs,build}.py`)
+    and the `evoab runs`, `evoab usage`, and `evoab settings` subcommands.
+  - Retained the lean standalone resource CLI commands: `evoab models`,
+    `evoab images`, `evoab benchmarks`, and `evoab robots`.
+
 - Prune multi-paper reproduction abstractions and Web/Studio UI shells to focus
   EvoAB on a lean tool-calling robotic-use agent with shared simulation
   evaluation interfaces:

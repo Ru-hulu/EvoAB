@@ -14,8 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from evoab.apps.workbench import launcher
-from evoab.apps.workbench.service import Workbench
+from evoab.apps.workbench import benchmarks
 from evoab.cli import build_parser
 from evoab.config import REASONING_EFFORTS
 from evoab.envs.docker.network import CHINA_MIRRORS, _probe_hub, _redact_proxy, resolve_build_network
@@ -246,28 +245,20 @@ class BuildNetworkTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             resolve_build_network({"EVOAB_CONTAINER_BUILD_PROXY": "maybe"})
 
-    def test_workbench_prepare_and_system_check_share_docker_network_resolver(self):
-        with TemporaryDirectory() as directory:
-            bench = Workbench(Path(directory))
-            with patch("evoab.apps.workbench.benchmarks.start_setup", return_value=42) as start_setup:
-                bench.prepare("libero")
-                _, kwargs = start_setup.call_args
-                self.assertNotIn("environment", kwargs)
-
-            fake_net = resolve_build_network(
-                {"https_proxy": "http://172.16.0.13:5848"},
-                probe=lambda proxies: bool(proxies),
-            )
-            with patch("evoab.envs.docker.network.resolve_build_network", return_value=fake_net):
-                report = bench.system_check()
-            network_check = next(item for item in report["checks"] if item["key"] == "network")
-            self.assertTrue(network_check["ok"])
-            self.assertEqual(network_check["detail"], "host proxy (http://172.16.0.13:5848)")
+    def test_benchmarks_system_check_uses_docker_network_resolver(self):
+        fake_net = resolve_build_network(
+            {"https_proxy": "http://172.16.0.13:5848"},
+            probe=lambda proxies: bool(proxies),
+        )
+        with patch("evoab.envs.docker.network.resolve_build_network", return_value=fake_net):
+            report = benchmarks.system_check()
+        network_check = next(item for item in report["checks"] if item["key"] == "network")
+        self.assertTrue(network_check["ok"])
+        self.assertEqual(network_check["detail"], "host proxy (http://172.16.0.13:5848)")
 
 
 class ReasoningEffortParityTests(unittest.TestCase):
-    def test_cli_config_and_studio_share_one_reasoning_effort_list(self):
-        self.assertEqual(launcher.REASONING_EFFORTS, REASONING_EFFORTS)
+    def test_cli_and_config_share_one_reasoning_effort_list(self):
         parser = build_parser()
         run_parser = next(action.choices["run"] for action in parser._actions if getattr(action, "dest", None) == "command")
         effort_action = next(action for action in run_parser._actions if action.dest == "reasoning_effort")
@@ -279,7 +270,7 @@ class ReasoningEffortParityTests(unittest.TestCase):
 class ArtifactLayoutTests(unittest.TestCase):
     def test_artifact_store_creates_subdirectories_lazily(self):
         with TemporaryDirectory() as directory:
-            root = Path(directory) / "run"
+            root = Path(directory).resolve() / "run"
             store = ArtifactStore(root)
             try:
                 self.assertFalse((root / "images").exists())

@@ -1,20 +1,11 @@
-"""Benchmark registry, preparation status and setup jobs.
-
-Every managed benchmark appears here with how it is
-prepared: ``container`` integrations run ``evoab images pull`` to pull or build their
-Docker image (per runtime profile where they have several), ``custom`` ones
-wrap a user's own image. Status comes
-from the runtime records that setup writes under the cache directory.
-"""
+"""Benchmark registry, prepared Docker image inspection and task catalogs."""
 
 from __future__ import annotations
 
 import ast
 import json
-import shlex
-import os
-import sys
-import time
+import shutil
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,16 +17,15 @@ from evoab import __version__
 from evoab.envs.catalog import REGISTRY
 from evoab.envs.docker.config import adapter_for
 from evoab.envs.docker.runtime import cache_root, runtime_root
-from evoab.apps.workbench import jobs
 
 
 _BY_INTEGRATION = {info.integration: info for info in REGISTRY}
 
 
-def launch_target(integration: str, profile: str, task: str) -> tuple[str | None, str]:
+def _split_task_target(integration: str, profile: str, task: str) -> tuple[str | None, str]:
     info = _BY_INTEGRATION.get(integration)
     if not info or not info.task_selector:
-        raise ValueError(f"Studio cannot launch {integration} runs yet")
+        raise ValueError(f"{integration} has no task selector")
     if info.task_selector == "suite/task":
         suite, name = task.split("/", 1)
         return suite, name
@@ -111,7 +101,6 @@ def prepared_runtimes(root: Path | None = None) -> list[PreparedRuntime]:
     runtimes = []
     for record in sorted(root.glob("*/*/runtime.json")):
         stat = record.stat()
-        # Setup replaces records atomically, even on mounts with coarse timestamps.
         fingerprint = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
         cached = _parsed.get(record)
         if cached is None or cached[0] != fingerprint:
@@ -119,7 +108,7 @@ def prepared_runtimes(root: Path | None = None) -> list[PreparedRuntime]:
             _parsed[record] = cached
         runtime = cached[1]
         if runtime is None or not runtime.container:
-            continue  # records of native interpreters predate container-only runtimes
+            continue
         if runtime.container.get("imported_image") and not runtime.validation.get("launch_verified"):
             continue
         if _BY_INTEGRATION[runtime.integration].task_selector:
@@ -129,7 +118,6 @@ def prepared_runtimes(root: Path | None = None) -> list[PreparedRuntime]:
             except (FileNotFoundError, ValueError):
                 continue
             from evoab.envs.docker.container import adapter_spec
-            # A runtime built from an older container recipe must be deployed again.
             try:
                 spec = adapter_spec(args, adapter_for(args))
             except ValueError:
@@ -190,9 +178,8 @@ def _parse_runtime(record: Path) -> PreparedRuntime | None:
             "max_steps": spec.get("max_steps"),
         }
         if selector:
-            runtime_profile, task_name = launch_target(integration, profile, task_id)
+            runtime_profile, task_name = _split_task_target(integration, profile, task_id)
             tasks[task_id].update(runtime_profile=runtime_profile, native_task=task_name)
-        # Integration-owned catalog facts.
         facts = _integration_task_metadata(integration, task_id, payload.get("native_root"))
         tasks[task_id].update({key: value for key, value in facts.items()
                                if value is not None or key not in tasks[task_id]})
@@ -206,14 +193,6 @@ def _parse_runtime(record: Path) -> PreparedRuntime | None:
                            payload.get("container"))
 
 
-def _setup_dir(runs_root: Path) -> Path:
-    return runs_root / ".studio" / "setup"
-
-
-def _setup_record(runs_root: Path, integration: str, profile: str) -> Path:
-    return _setup_dir(runs_root) / f"{integration}-{profile}.json"
-
-
 def preferred_runtimes() -> dict[tuple[str, str], PreparedRuntime]:
     """One runtime per (integration, profile)."""
     result: dict[tuple[str, str], PreparedRuntime] = {}
@@ -223,8 +202,7 @@ def preferred_runtimes() -> dict[tuple[str, str], PreparedRuntime]:
 
 
 def container_info(integration: str) -> dict[str, Any] | None:
-    """The integration's container recipe as Studio shows it, or None."""
-    import shutil
+    """The integration's container recipe metadata, or None."""
     from evoab.envs.docker.container import spec_for
     try:
         spec = spec_for(integration)
@@ -236,13 +214,13 @@ def container_info(integration: str) -> dict[str, Any] | None:
             "gpu": spec.gpu, "license": spec.license, "docker": shutil.which("docker") is not None}
 
 
-def overview(runs_root: Path) -> list[dict[str, Any]]:
+def overview() -> list[dict[str, Any]]:
     """Every registered benchmark with the status of each runtime profile."""
     prepared = preferred_runtimes()
     items = []
     for info in REGISTRY:
         if info.integration == "custom":
-            items += _custom_items(runs_root, prepared)
+            items += _custom_items(prepared)
             continue
         container = container_info(info.integration)
         profiles = info.profiles or ("default",)
@@ -251,22 +229,7 @@ def overview(runs_root: Path) -> list[dict[str, Any]]:
             runtime = prepared.get((info.integration, profile))
             if runtime is None and profile == "default":
                 runtime = next((r for (i, _), r in prepared.items() if i == info.integration), None)
-            record_path = _setup_record(runs_root, info.integration, profile)
-            job = jobs.read_record(record_path)
-            failed = job is not None and job.get("exit_code") not in (None, 0) and not job.get("uninstalled_at")
-            if job and jobs.is_running(job):
-                status = "preparing"
-            elif failed and runtime is not None and runtime.prepared_at >= float(job.get("started_at") or 0):
-                # This deployment published its runtime but the launch check then failed.
-                status = "setup_failed"
-            elif runtime is not None:
-                status = "ready"
-            elif failed:
-                status = "setup_failed"
-            elif container is not None:
-                status = "not_prepared"
-            else:
-                status = info.setup  # an integration without a container recipe
+            status = "ready" if runtime is not None else ("not_prepared" if container is not None else info.setup)
             suites: dict[str, int] = {}
             for task in (runtime.tasks.values() if runtime else ()):
                 suites[task["suite"]] = suites.get(task["suite"], 0) + 1
@@ -277,22 +240,13 @@ def overview(runs_root: Path) -> list[dict[str, Any]]:
                 "suites": suites,
                 "prepared_at": runtime.prepared_at if runtime else None,
                 "package_version": runtime.package_version if runtime else None,
-                "launchable": (status == "ready" and runtime is not None and info.task_selector is not None
-                               and bool(runtime.tasks)),
-                "empty": (status == "ready" and runtime is not None and info.task_selector is not None
-                          and not runtime.tasks),
-                "last_setup_failed": failed,
-                "installed": runtime is not None,
-                "setup_log": jobs.log_tail(record_path, 12) if job else "",
                 "image": (runtime.container or {}).get("image") if runtime else None,
             })
         items.append({
             "container": container,
-            # Studio deploys a benchmark in one step when it has a Docker recipe.
             "deploy": "container" if container else None,
             "integration": info.integration,
             "title": info.title,
-            "kind": "simulation",  # Studio groups benchmarks by kind
             "simulator": info.simulator,
             "embodiment": info.embodiment,
             "setup": info.setup,
@@ -303,7 +257,7 @@ def overview(runs_root: Path) -> list[dict[str, Any]]:
     return items
 
 
-def _custom_items(runs_root: Path, prepared: dict) -> list[dict[str, Any]]:
+def _custom_items(prepared: dict) -> list[dict[str, Any]]:
     """One entry per registered custom benchmark (runtime profile = benchmark name)."""
     from evoab.envs.custom import manifest as manifests
     items = []
@@ -311,42 +265,25 @@ def _custom_items(runs_root: Path, prepared: dict) -> list[dict[str, Any]]:
         try:
             manifest = manifests.load(name)
         except ValueError as error:
-            items.append({"integration": "custom", "title": name, "kind": "simulation", "simulator": "", "embodiment": "",
+            items.append({"integration": "custom", "title": name, "simulator": "", "embodiment": "",
                           "setup": "custom", "description": f"Invalid manifest: {error}", "requirements": "", "profiles": []})
             continue
         runtime = prepared.get(("custom", name))
-        record_path = _setup_record(runs_root, "custom", name)
-        job = jobs.read_record(record_path)
-        status = ("preparing" if job and jobs.is_running(job) else "ready" if runtime is not None
-                  else "setup_failed" if job and job.get("exit_code") not in (None, 0) else "not_prepared")
+        status = "ready" if runtime is not None else "not_prepared"
         items.append({
-            "integration": "custom", "title": manifest.title, "kind": "simulation", "simulator": manifest.simulator,
+            "integration": "custom", "title": manifest.title, "simulator": manifest.simulator,
             "embodiment": manifest.embodiment, "setup": "custom", "description": manifest.description,
             "requirements": f"{manifest.make} · {manifest.image}", "name": name,
             "profiles": [{"profile": name, "status": status, "task_count": len(runtime.tasks) if runtime else 0,
                           "suites": {name: len(runtime.tasks)} if runtime else {},
                           "prepared_at": runtime.prepared_at if runtime else None,
                           "package_version": runtime.package_version if runtime else None,
-                          "launchable": bool(runtime and runtime.tasks),
-                          "empty": status == "ready" and runtime is not None and not runtime.tasks,
-                          "setup_log": jobs.log_tail(record_path, 12) if job else ""}],
+                          "image": (runtime.container or {}).get("image") if runtime else None}],
         })
     return items
 
 
-def demo_file(runtime: PreparedRuntime, task: str) -> Path | None:
-    if runtime.integration == "libero_pro" and task in runtime.tasks:
-        from evoab.envs.libero_pro.demo_assets import preview_path
-        return preview_path(runtime.root, task)
-    return None
-
-
-def runtime_for_launch(integration: str, profile: str) -> PreparedRuntime | None:
-    return preferred_runtimes().get((integration, profile))
-
-
 def _shown_runtime(integration: str, profile: str, prepared: dict) -> PreparedRuntime | None:
-    """The runtime Studio's row for this profile shows (its overview fallback included)."""
     runtime = prepared.get((integration, profile))
     if runtime is None and profile == "default":
         runtime = next((entry for (name, _), entry in prepared.items() if name == integration), None)
@@ -354,11 +291,7 @@ def _shown_runtime(integration: str, profile: str, prepared: dict) -> PreparedRu
 
 
 def _recorded_images(root: Path) -> list[tuple[str, str]]:
-    """(deployment, image) for every other runtime record naming a Docker image.
-
-    Raw records count, not only currently ready ones: an older or stale record still
-    depends on its image, so its reference must survive this deployment's cleanup.
-    """
+    """(deployment, image) for every other runtime record naming a Docker image."""
     target = Path(root).resolve()
     found = []
     for record in sorted(cache_root().glob("*/*/runtime.json")):
@@ -376,13 +309,8 @@ def _recorded_images(root: Path) -> list[tuple[str, str]]:
     return found
 
 
-def uninstall(runs_root: Path, integration: str, profile: str = "default", *, timeout: float = 5.0) -> dict[str, Any]:
-    """Remove one Docker deployment's image and records; keep runs, assets and caches.
-
-    The target is the runtime Studio shows for that profile, so this never removes
-    another profile's installation. Active setup and Studio runs are refused here;
-    the CLI's own launches are protected only by Docker's non-force image removal.
-    """
+def uninstall(integration: str, profile: str = "default", *, timeout: float = 5.0) -> dict[str, Any]:
+    """Remove one Docker deployment's image and records; keep runs, assets and caches."""
     from evoab.envs.docker import container as runtime_images
 
     info = _BY_INTEGRATION.get(integration)
@@ -392,13 +320,6 @@ def uninstall(runs_root: Path, integration: str, profile: str = "default", *, ti
         raise ValueError(f"{integration} has no Docker recipe to uninstall")
     if profile not in (info.profiles or ("default",)):
         raise ValueError(f"unknown profile {profile!r} for {integration}")
-    for record_path in _setup_dir(runs_root).glob(f"{integration}-*.json"):
-        job = jobs.read_record(record_path)
-        if job is not None and jobs.is_running(job):
-            raise ValueError(f"{integration} is being prepared; wait for deployment to finish")
-    from evoab.apps.workbench.runs import load_launches
-    if any(item.get("integration") == integration and item.get("alive") for item in load_launches(runs_root)):
-        raise ValueError(f"{integration} has a running evaluation; stop it first")
     runtime = _shown_runtime(integration, profile, preferred_runtimes())
     if runtime is None:
         raise ValueError(f"{integration}/{profile} is not deployed")
@@ -409,25 +330,15 @@ def uninstall(runs_root: Path, integration: str, profile: str = "default", *, ti
                                                   others=_recorded_images(runtime.root), timeout=timeout)
     except TimeoutError as error:
         raise ValueError(f"{integration} is being prepared; wait for deployment to finish") from error
-    # Keep the setup log; only its failed status would outlive the deployment it described.
-    for name in {profile, runtime.profile}:
-        record_path = _setup_record(runs_root, integration, name)
-        if record_path.is_file():
-            jobs.update_record(record_path, uninstalled_at=time.time())
     remaining = _shown_runtime(integration, profile, preferred_runtimes())
     return {**result, "integration": integration, "profile": profile, "runtime_profile": runtime.profile,
             "remaining": {"profile": remaining.profile} if remaining else None}
 
 
 def tasks_for(integration: str, profile: str) -> list[dict[str, Any]]:
-    runtime = runtime_for_launch(integration, profile)
+    runtime = preferred_runtimes().get((integration, profile))
     if runtime is not None:
-        rows = []
-        for task, entry in runtime.tasks.items():
-            if demo_file(runtime, task):
-                entry = {**entry, "demo_url": f"/api/benchmarks/{integration}/{profile}/demos/{task}"}
-            rows.append(entry)
-        return sorted(rows, key=lambda t: (t["suite"], t["task"]))
+        return sorted(runtime.tasks.values(), key=lambda t: (t["suite"], t["task"]))
     return []
 
 
@@ -448,12 +359,7 @@ def declared_suites(integration: str) -> dict[str, str]:
 
 
 def suite_overview(integration: str, tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """One row per suite present in the task catalog; [] when the benchmark has no suites.
-
-    The catalog (task IDs in the pulled image) decides which suites exist; the
-    benchmark's declared suites only order them and describe them. Undeclared
-    suites follow, alphabetically, without a summary.
-    """
+    """One row per suite present in the task catalog; [] when the benchmark has no suites."""
     groups: dict[str, list[dict[str, Any]]] = {}
     for task in tasks:
         suite = suite_of(task["task"])
@@ -467,58 +373,41 @@ def suite_overview(integration: str, tasks: list[dict[str, Any]]) -> list[dict[s
             for name in order]
 
 
-def task_info(integration: str, profile: str, task: str) -> dict[str, Any] | None:
-    return next((t for t in tasks_for(integration, profile) if t["task"] == task), None)
+def system_check() -> dict[str, Any]:
+    """Check local Docker, GPU containers, disk space, model presets and build network."""
+    from evoab.agent.models import catalog
+    from evoab.envs.docker.network import resolve_build_network
 
+    checks = []
 
-def start_setup(runs_root: Path, integration: str, profile: str, wheel: str | None = None, *,
-                environment: dict[str, str] | None = None,
-                accept_license: str | None = None, image_archive: str | None = None,
-                image_directory: str | Path | None = None) -> int:
-    """Run ``evoab images pull`` (then ``evoab images check``) for one benchmark in the background.
+    def add(key, ok, detail, fix=""):
+        checks.append({"key": key, "ok": bool(ok), "detail": detail, "fix": "" if ok else fix})
 
-    ``wheel`` is the evoab-runtime wheel baked into the image; without it the image
-    holds only EvoAB's dependencies and runs mount the code. ``image_directory`` fixes the directory
-    the archive name resolves in; the pull child receives it as
-    ``EVOAB_IMAGE_IMPORT_DIR``, so both the pre-check and the child's import read
-    the same path chosen when the job started.
-    """
-    if image_archive:
-        from evoab.envs.docker.image_import import DIRECTORY_ENV, archive_path, import_directory
-        directory = import_directory(directory=image_directory)
-        archive_path(image_archive, directory=directory)
-        if integration == "custom":
-            raise ValueError("Image import requires a supported container deployment")
-        environment = {**(environment or {}), DIRECTORY_ENV: str(directory)}
-    info = next((b for b in REGISTRY if b.integration == integration), None)
-    record_path = _setup_record(runs_root, integration, profile)
-    existing = jobs.read_record(record_path)
-    if existing and jobs.is_running(existing):
-        raise ValueError(f"{integration}/{profile} is already being prepared")
-    evoab = [sys.executable, "-m", "evoab", "images"]
-    check = None
-    if integration == "custom":
-        from evoab.envs.custom import manifest as manifests
-        manifests.load(profile)
-        pull = [*evoab, "pull", profile]
-    else:
-        if container_info(integration) is None:
-            raise ValueError(f"{integration} has no container recipe")
-        if info is not None and info.profiles and profile not in info.profiles:
-            raise ValueError(f"unknown profile {profile!r} for {integration}")
-        pull = [*evoab, "pull", integration]
-        if image_archive:
-            pull += ["--archive", image_archive]  # an imported image is launch-checked while importing
-        else:
-            check = [*evoab, "check", integration]
-        if accept_license:
-            pull += ["--accept-license", accept_license]
-    if wheel:
-        wheel_path = Path(wheel).expanduser()
-        if not wheel_path.is_file():
-            raise ValueError(f"runtime wheel not found: {wheel_path}")
-        pull += ["--wheel", str(wheel_path)]
-    command = pull if check is None else ["sh", "-c", f"{shlex.join(pull)} && {shlex.join(check)}"]
-    # Unbuffered so pull/build progress reaches the setup log Studio shows while it runs.
-    return jobs.start(command, record_path, env={**os.environ, **(environment or {}), "PYTHONUNBUFFERED": "1"},
-                      integration=integration, profile=profile, container=True, requested_at=time.time())
+    docker = shutil.which("docker")
+    add("docker", docker, docker or "docker not found", "Install Docker Engine (docs.docker.com/engine/install).")
+    info = None
+    if docker:
+        result = subprocess.run([docker, "info", "--format", "{{json .Runtimes}}"], capture_output=True, text=True,
+                                timeout=30)
+        info = result.stdout if result.returncode == 0 else None
+        add("docker_access", info is not None, "Docker daemon reachable" if info else (result.stderr.strip()[-200:]),
+            "Add this user to the docker group (sudo usermod -aG docker $USER), then log in again.")
+    toolkit = shutil.which("nvidia-ctk") or shutil.which("nvidia-container-runtime")
+    add("gpu_containers", toolkit and info and "nvidia" in info,
+        "NVIDIA Container Toolkit configured" if toolkit and info and "nvidia" in info else "GPU containers unavailable",
+        "Install nvidia-container-toolkit, run sudo nvidia-ctk runtime configure --runtime=docker, restart Docker.")
+    free = shutil.disk_usage(Path.home()).free / 2**30
+    add("disk", free >= 120, f"{free:.0f} GiB free", "Free at least 120 GiB (images and assets).")
+    try:
+        presets = catalog.presets()
+    except RuntimeError as error:
+        presets = []
+        add("agent_runtime", False, str(error), "pip install 'evoab[agent]'")
+    add("model_presets", presets, f"{len(presets)} model presets",
+        "Add a provider and preset with `evoab models add-provider` and `evoab models add-preset`.")
+    try:
+        network = resolve_build_network()
+        add("network", True, network.label)
+    except ValueError as error:
+        add("network", False, str(error), "Set EVOAB_CONTAINER_BUILD_PROXY to '0' or '1', or unset it.")
+    return {"ok": all(c["ok"] for c in checks), "checks": checks}
