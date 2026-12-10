@@ -1,4 +1,4 @@
-"""Event selection, UI delivery, and compatible trajectory persistence."""
+"""Event selection and trajectory persistence."""
 
 from __future__ import annotations
 
@@ -8,80 +8,15 @@ import threading
 from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Any, Literal
+from typing import IO, Any
 
 from evoab.records.artifacts.store import ArtifactStore
 from evoab.records.artifacts.trajectory import TRAJECTORY, encode_event
 from evoab.records.events.core import (
     AgentActivity, AgentRunFinished, AgentRunStarted, AssistantText, ErrorEvent,
-    Event, EventBus, NativeOutcome, ObservationSampled, RunSummary, ToolCall, ToolCallBatch,
+    Event, EventBus, NativeOutcome, ObservationSampled, RunSummary, ToolCall,
     ToolQueueSnapshot, ToolResult,
 )
-
-if TYPE_CHECKING:
-    from evoab.apps.console import ConsoleRenderer
-
-
-class ConsoleSubscriber:
-    """Choose the canonical tool stream and deliver it to the console renderer."""
-
-    def __init__(self, renderer: ConsoleRenderer | None = None) -> None:
-        if renderer is None:
-            from evoab.apps.console import ConsoleRenderer
-            renderer = ConsoleRenderer()
-        self._renderer = renderer
-        self._tool_event_source: Literal["agent", "execution"] = "execution"
-
-    def __call__(self, event: Event) -> None:
-        if isinstance(event, AgentRunStarted):
-            self._tool_event_source = event.tool_event_source
-        if self._tool_event_source == "agent":
-            if isinstance(event, (ToolCall, ToolCallBatch)):
-                return
-            if isinstance(event, ToolResult):
-                if not event.success:
-                    self._renderer.render_execution_failure(event)
-                return
-        self._renderer.render(event)
-
-    def close(self) -> None:
-        self._renderer.close()
-
-
-class TuiSubscriber:
-    """Select events without importing Textual or knowing its application state."""
-
-    def __init__(
-        self,
-        render: Callable[[Event], None],
-        dispatch: Callable[..., Any],
-    ) -> None:
-        self._render = render
-        self._dispatch = dispatch
-        self._tool_event_source: Literal["agent", "execution"] = "execution"
-
-    def __call__(self, event: Event) -> None:
-        if isinstance(event, AgentRunStarted):
-            self._tool_event_source = event.tool_event_source
-        if self._tool_event_source == "agent":
-            if isinstance(event, ToolCall):
-                return
-            if isinstance(event, ToolResult):
-                if event.success:
-                    return
-                event = ErrorEvent(
-                    timestamp_unix_s=event.timestamp_unix_s,
-                    session_id=event.session_id,
-                    event_seq=event.event_seq,
-                    source_step=event.tool_execution_seq,
-                    turn=event.turn,
-                    message=f"runtime {event.tool_name}: {event.output}",
-                )
-        if isinstance(event, (
-            AgentRunStarted, AgentRunFinished, AssistantText, ToolCall,
-            ToolCallBatch, ToolResult, ErrorEvent, AgentActivity,
-        )):
-            self._dispatch(self._render, event)
 
 
 class EventSubscriptions:

@@ -3,10 +3,11 @@
 import numpy as np
 
 from .base_adapter import LiberoAdapter
-from evoab.servers.actor.libero_profile import PROPRIOCEPTION
 from evoab.envs.protocol.contracts import RequestRejected
 
 from .relative_action import ACTION_BINDING, native_action
+
+PROPRIOCEPTION = "actor_observation_state"
 
 
 class LiberoPolicyAdapter(LiberoAdapter):

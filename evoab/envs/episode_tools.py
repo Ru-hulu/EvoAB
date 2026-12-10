@@ -35,9 +35,10 @@ EPISODE_MODULE = ToolModule("episode", lambda session: EpisodeTools(session.epis
 
 
 def configure_user_tools(session):
-    from evoab.tools.user import UserTools
-    return UserTools(session.episode, session.args.compiled_recipe.user_tools)
+    from evoab.tools.user import UserTools, load_tools, resolve_file
+    tools = load_tools(resolve_file(str(session.args.tools_file), None))
+    return UserTools(session.episode, tools)
 
 
 USER_TOOLS_MODULE = ToolModule("user_tools", configure_user_tools,
-    label="Your tools", description="Python functions marked with @tool in inputs.tools_file.")
+    label="Your tools", description="Python functions marked with @tool in --tools-file.")

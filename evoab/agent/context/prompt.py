@@ -75,11 +75,8 @@ class PromptContext:
 
     integration_name: str
     task: str
-    action_model_name: str | None = None
     episode: Any | None = None
     session_dir: Path | None = None
-    # How the role acts: any of "tools" (calls), "code" (programs) and "action" (chunks).
-    act: tuple[str, ...] = ("tools",)
     # "compact" is the minimal baseline presentation.
     style: str = "full"
     # The first user message already carries a calibrated RGB observation.
@@ -115,19 +112,10 @@ def assemble_prompt(
         raise ValueError(f"Invalid tool return mode: {context.tool_return_mode}")
     if context.resource_scheduling not in {"per-resource", "global-serial"}:
         raise ValueError(f"Invalid resource scheduling: {context.resource_scheduling}")
-    if not context.act or set(context.act) - {"tools", "code", "action"}:
-        raise ValueError(f"Invalid ways of acting: {context.act}")
     prompt = _append_resource(prompt, prompts / "runtime" / "process_control.md")
     calls = ("tool_calling.md", "batch.md", f"resource_{context.resource_scheduling}.md",
              "return_immediate.md")
-    if compact:
-        resources = ("tool_calling.md", "return_immediate.md")
-    elif "code" not in context.act:
-        resources = calls
-    elif "tools" in context.act:
-        resources = (*calls, "code_as_policy.md", "tools_and_code.md")
-    else:
-        resources = ("code_as_policy.md",)
+    resources = ("tool_calling.md", "return_immediate.md") if compact else calls
     for name in resources:
         prompt = _append_resource(prompt, prompts / "runtime" / name)
     for name in context.tool_prompt_resources:

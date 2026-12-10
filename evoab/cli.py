@@ -20,13 +20,11 @@ from evoab.records import default_runs_root
 
 
 WORKBENCH_COMMANDS = {
-    "runs": "List, launch, trace and stop runs (same as Studio)",
-    "methods": "The method library: list, components, validate",
+    "runs": "List, launch, trace and stop runs",
     "models": "Model providers and presets",
     "benchmarks": "List benchmarks and their tasks",
     "usage": "Token usage by API and model",
-    "settings": "Show or change Studio defaults",
-    "studio": "Start the Studio web client",
+    "settings": "Show or change saved CLI defaults",
 }
 
 
@@ -97,33 +95,38 @@ def selected_integration(args) -> str | None:
 def build_parser(integration_spec=None) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="evoab",
-        description="evoab — an open platform for robot-use agents", allow_abbrev=False
+        description="evoab — a lean robot-use agent harness with simulation evaluation interfaces",
+        allow_abbrev=False,
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     subparsers = parser.add_subparsers(dest="command")
     common = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     agent = common.add_argument_group("Agent")
     add_target_arguments(agent, required=True)
-    agent.add_argument(
-        "--recipe", metavar="METHOD",
-        help="Method id from the method library (evoab methods) or a recipe file; "
-             "default: the benchmark's default method")
-    agent.add_argument(
-        "--set", action="append", default=[], metavar="PATH=VALUE",
-        help="Override a recipe value by dotted path, read as YAML, e.g. "
-             "--set 'roles.main.action.horizon=[16,32]' or --set inputs.depth=false (repeatable)")
-    agent.add_argument(
-        "--experience-dir",
-        help="Directory carrying programs between episodes of a method that carries experience")
-    agent.add_argument("--model", help="Model preset for the entry role (evoab models; unless the recipe pins one)")
+    agent.add_argument("--model", help="Model preset (evoab models)")
     agent.add_argument("--reasoning-effort", choices=REASONING_EFFORTS,
-                       default=None, help="Reasoning effort of the entry role's model (default: the preset's)")
+                       default=None, help="Reasoning effort of the model (default: the preset's)")
+    agent.add_argument("--max-turns", type=_nonnegative, default=0,
+                       help="Maximum agent turns (0 = until episode ends)")
+    agent.add_argument("--depth", action=argparse.BooleanOptionalAction, default=None,
+                       help="Require or disable depth input (default: environment default)")
+    agent.add_argument("--tool-style", choices=("full", "compact"), default="full",
+                       help="Tool result presentation style (default: full)")
+    agent.add_argument("--prompt-append", default="",
+                       help="Extra instructions appended to the system prompt")
+    agent.add_argument("--tools-file", metavar="PATH",
+                       help="Python file containing additional @tool functions")
+    agent.add_argument("--initial-observation", action="store_true",
+                       help="Attach a calibrated initial RGB observation in the first user message")
+    agent.add_argument("--resource-scheduling", choices=("per-resource", "global-serial"),
+                       default="per-resource", help="Tool scheduling policy (default: per-resource)")
+    agent.add_argument("--execution-mode", choices=("parallel", "replanning"), default=None,
+                       help="Override integration execution mode")
     services = common.add_argument_group("Services")
     services.add_argument("--env-url", dest="env_url",
                           help="HTTP(S) address of an already prepared episode service")
     services.add_argument("--sam3-url", dest="sam3_url",
                           help="Address of a running SAM3 service for object segmentation with locate")
-    services.add_argument("--action-model-url", dest="action_model_url")
     services.add_argument(
         "--obs-pipeline",
         dest="obs_pipeline",
@@ -157,28 +160,16 @@ def build_parser(integration_spec=None) -> argparse.ArgumentParser:
     run.add_argument("--verifier-url", help="Submit the completed run to this verification service")
     run.add_argument("--verifier-model", help="Verify the completed run in-process with this EvoAB model preset")
     run.add_argument("--verifier-timeout-s", type=float, default=30, help="Verification acknowledgement timeout")
-    for command, timeout in ((run, 10800),):
-        command.add_argument("--instruction", help="Override the environment's task instruction")
-        command.add_argument("--episode-timeout-s", type=_nonnegative, default=timeout,
-                             help="Episode wall-clock budget; excludes environment startup; 0 disables")
-        from evoab.embody import ROBOT_BACKENDS
-        if integration_spec and integration_spec.name in ROBOT_BACKENDS:
-            command.add_argument("--seed", type=int, help="Optional expected episode seed")
-            command.add_argument("--episode-instance-id", help="Pin the service instance returned by the robot probe")
-        else:
-            add_runtime_arguments(command)
-            add_launch_arguments(command, managed=True)
-        command.add_argument("--monitor", action="store_true", help="Serve a local live Web console")
-        command.add_argument("--monitor-host", default="127.0.0.1")
-        command.add_argument("--monitor-port", type=int, default=8765)
-    replay = subparsers.add_parser(
-        "replay", allow_abbrev=False,
-        help="Replay recorded runs step by step in the browser; no GPU, model or environment needed")
-    replay.add_argument("run_dir", nargs="+", type=Path, metavar="RUN",
-                        help="A run directory or a directory of runs")
-    replay.add_argument("--host", default="127.0.0.1")
-    replay.add_argument("--port", type=int, default=8765)
-    replay.add_argument("--no-browser", action="store_true", help="Print the address instead of opening it")
+    run.add_argument("--instruction", help="Override the environment's task instruction")
+    run.add_argument("--episode-timeout-s", type=_nonnegative, default=10800,
+                     help="Episode wall-clock budget; excludes environment startup; 0 disables")
+    from evoab.embody import ROBOT_BACKENDS
+    if integration_spec and integration_spec.name in ROBOT_BACKENDS:
+        run.add_argument("--seed", type=int, help="Optional expected episode seed")
+        run.add_argument("--episode-instance-id", help="Pin the service instance returned by the robot probe")
+    else:
+        add_runtime_arguments(run)
+        add_launch_arguments(run, managed=True)
     doctor = subparsers.add_parser(
         "doctor",
         help="Diagnose the installation and configuration offline",
@@ -195,7 +186,7 @@ def build_parser(integration_spec=None) -> argparse.ArgumentParser:
     deploy = subparsers.add_parser("deploy", help="Run a prepared environment container in the foreground",
                                    allow_abbrev=False)
     kinds = deploy.add_subparsers(dest="service", required=True)
-    # Only environments are deployed; policy and SAM3 services are reached by URL.
+    # Only environments are deployed; SAM3 services are reached by URL.
     service = kinds.add_parser("env", allow_abbrev=False)
     service.add_argument("--benchmark", required=True, metavar="NAME")
     service.add_argument("--task", help="Task ID as evoab benchmarks tasks lists it, e.g. libero_spatial/pick_up_...")
@@ -223,7 +214,6 @@ def main(argv=None, *, _supervised=False) -> None:
     if argv and argv[0] == "ob-proxy":
         from evoab.envs.observation.toolpackage.cli import main as ob_proxy_main
         raise SystemExit(ob_proxy_main(argv[1:]))
-    # Same operations as Studio; they need no integration or run configuration.
     if argv and argv[0] == "robots":
         from evoab.apps.workbench.robots import main as robots_main
         return robots_main(argv[1:])
@@ -252,17 +242,6 @@ def main(argv=None, *, _supervised=False) -> None:
             apply_target(args)
         except ValueError as error:
             parser.error(str(error))
-    if args.command == "replay":
-        from evoab.apps.web.runtime import serve_directories
-        try:
-            if not 0 <= args.port <= 65535:
-                raise ValueError("--port must be between 0 and 65535")
-            serve_directories(args)
-        except (ValueError, OSError, RuntimeError) as error:
-            parser.exit(1, f"{error}\n")
-        return
-    if args.command == "run" and not 0 <= args.monitor_port <= 65535:
-        parser.error("--monitor-port must be between 0 and 65535")
     if args.command == "run":
         args.deploy = "local" if args.benchmark and not (args.env_url or os.environ.get("EVOAB_ENV_URL")) else None
     if args.command == "deploy":
@@ -288,9 +267,6 @@ def main(argv=None, *, _supervised=False) -> None:
             else "Configuration valid"
         )
         return
-    if args.command == "run" and args.recipe.loop.episodes.repeat > 1:
-        from evoab.recipe.episodes import run_sequence
-        raise SystemExit(run_sequence(argv, args))
     if args.command == "run" and args.deploy == "local":
         from evoab.envs.docker.manager import run_evaluation
         from evoab.envs.docker.process import enable_child_reaping
@@ -315,7 +291,6 @@ def main(argv=None, *, _supervised=False) -> None:
         # macOS images do not ship GNU timeout. Keep the same signal/exit contract
         # with Python's process supervisor instead of rejecting an otherwise valid run.
         import subprocess
-        # Keep the Studio episode claim with the worker if its supervisor exits.
         child = subprocess.Popen(command, pass_fds=(int(episode_fd),) if episode_fd is not None else ())
         try:
             raise_code = child.wait(timeout=args.episode_timeout_s)

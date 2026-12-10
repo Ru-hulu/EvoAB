@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- Prune multi-paper reproduction abstractions and Web/Studio UI shells to focus
+  EvoAB on a lean tool-calling robotic-use agent with shared simulation
+  evaluation interfaces:
+  - Removed `evoab/apps/web/`, `evoab/apps/studio/`, `evoab/apps/console.py`,
+    `evoab/apps/state.py` (`--monitor`, `evoab replay`, `evoab studio`), and
+    `evoab/apps/workbench/{recordings,team,direct_trace}.py`.
+  - Removed `evoab/recipe/`, `evoab/methods/` (`--recipe`, `--set`,
+    `evoab methods`), `evoab/agent/act/{code,action}/`, `evoab/servers/mcp/`,
+    `evoab/tools/hybrid/`, `evoab/servers/actor/`, `evoab/envs/hybrid.py`,
+    `evoab/envs/native_policy.py`, `evoab/agent/team/`, `evoab/agent/memory/`,
+    `evoab/envs/observation/{hub,episode}.py`, and `evoab/tools/observation.py`.
+  - Promoted common agent settings to first-class CLI and `SessionConfig`
+    options: `--max-turns`, `--depth` / `--no-depth`, `--tool-style`
+    (`full` | `compact`), `--prompt-append`, `--tools-file`,
+    `--initial-observation`, `--resource-scheduling`, and `--execution-mode`.
+  - Retained the unified HTTP v4 simulation protocol (`envs/protocol/`),
+    benchmark adapters (`libero`, `libero_pro`, `calvin`, `custom`), Docker
+    container management (`envs/docker/`, `evoab images`, `evoab deploy`),
+    embodiment backends (`embody/`), and the core tool-calling agent (`move`,
+    `set_gripper`, batch `locate`, `finish`).
+
 - Automatically attach fresh calibrated camera observations (`current_observation`
   with all available camera views and immutable `snapshot_id`, cached per
   `state_version`) to every tool-calling model request via `ToolTurnContext`,

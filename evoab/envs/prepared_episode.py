@@ -205,14 +205,12 @@ class Episode:
 class PreparedEpisodeSession:
     """Own connections and assemble explicitly supplied tool providers."""
 
-    def __init__(self, context, *, binding_factory=None, requirements_loader=None):
+    def __init__(self, context, *, requirements_loader=None):
         self.context, self.args = context, context.args
-        self.binding_factory = binding_factory
         self.tool_assembly = None
         self.requirements_loader = requirements_loader
         self.episode = self.result = None
         self.tool_providers = ()
-        self.action_model_name = None
         self._resources = []
         self.closed = False
 

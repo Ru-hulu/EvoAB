@@ -279,20 +279,15 @@ def _pending(launch: dict[str, Any], now: float) -> dict[str, Any]:
 
 
 def _method(method_id: str | None, agent: str) -> str:
-    """``Method label · agent`` for a run, using the method library when the method still exists."""
+    """``Method label · agent`` for a run."""
     from evoab.agent.loop import agent_launch
-    from evoab.recipe.methods import get_method
 
-    try:
-        method = get_method(method_id) if method_id else None
-    except ValueError:
-        method = None
     try:
         registered = agent_launch(agent) if agent != "—" else None
     except ValueError:
         registered = None
     agent_label = registered.label if registered is not None else agent
-    label = method.recipe.label if method is not None else (method_id or "—")
+    label = method_id or "tools"
     return f"{label} · {agent_label}"
 
 

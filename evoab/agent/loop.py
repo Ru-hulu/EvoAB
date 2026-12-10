@@ -1,13 +1,7 @@
-"""EvoAB's built-in agent, the only agent EvoAB runs.
+"""EvoAB's built-in tool-calling agent.
 
 ``--model`` names a model preset from :mod:`evoab.agent.models.catalog`, which owns
-provider connections, request APIs, retries and usage accounting. Two loops:
-
-``run``         an agent session over the role's calls: tools, ``run_program``
-                (act: code) and the action-chunk tool (act: action next to tools
-                or code), with the latest tool turn in each model request
-``run_direct``  act: [action] alone: each inference is one stateless request that
-                must return an action chunk (see :mod:`evoab.agent.act.action.runner`)
+provider connections, request APIs, retries and usage accounting.
 """
 
 from __future__ import annotations
@@ -22,15 +16,14 @@ from evoab.runtime.correlation import execution_role
 from evoab.runtime.episode import EpisodeControl, EpisodeStopped
 from evoab.records.artifacts.usage import (
     llm_call_scope,
-    normalize_usage,
     sum_usages,
 )
 
 
 class NativeAgent:
     workbench_launch = AgentLaunch(
-        label="EvoAB 内置 Agent",
-        description="使用 EvoAB 内置运行时与模型预设。",
+        label="EvoAB Built-in Agent",
+        description="EvoAB built-in tool-calling runtime and model presets.",
         probe_preset=probe_native_preset,
     )
 
@@ -43,46 +36,18 @@ class NativeAgent:
 
     @classmethod
     def config_options(cls, args) -> dict[str, Any]:
-        return {"reasoning_effort": args.reasoning_effort, "direct": getattr(args, "direct_config", None)}
+        return {"reasoning_effort": args.reasoning_effort}
 
     def __init__(self, *, model: str, control: EpisodeControl | None = None, reasoning_effort: str | None = None,
-                 direct=None, role: str = "main", accounting_dir: Path | None = None):
+                 role: str = "main", accounting_dir: Path | None = None):
         self.preset = model
         self.control = control if control is not None else EpisodeControl()
         self.reasoning_effort = reasoning_effort
-        self.direct_config = direct
         self.role = role
         self.accounting_dir = accounting_dir
 
     def close(self) -> None:
         return None
-
-    def run_direct(self, *, episode, integration: str, instruction: str, session_dir: Path,
-                   role: str | None = None) -> AgentResult:
-        from evoab.agent.act.action.runner import DirectPolicy
-        from evoab.agent.models.catalog import ModelClient
-        resolved_role = role or self.role
-        call_dir = self.accounting_dir or session_dir
-        role_run = Path(session_dir).name if self.accounting_dir is not None else None
-        started = time.time()
-        client = ModelClient(self.preset, reasoning_effort=self.reasoning_effort, control=self.control)
-        try:
-            policy = DirectPolicy(episode, client, integration=integration, instruction=instruction,
-                                  output_dir=session_dir, config=self.direct_config, control=self.control)
-            with (execution_role(resolved_role, role_run or ""),
-                  llm_call_scope(call_dir, role_run=role_run, role=resolved_role, phase="direct", preset=self.preset)):
-                outcome = policy.run()
-        finally:
-            client.close()
-        usage = normalize_usage(outcome.usage, requests=outcome.usage.get("requests", 0))
-        return AgentResult(
-            success=outcome.error is None and outcome.stop_reason not in {"timeout", "cancelled"},
-            message=stop.message if (stop := self.control.stopped) else f"{outcome.calls} inferences, {outcome.steps} control steps",
-            error=outcome.error, stop_reason=outcome.stop_reason, turns_used=outcome.calls,
-            provider_error=outcome.error if outcome.stop_reason == "provider_error" else None,
-            tool_calls=outcome.calls, steps_used=outcome.steps, elapsed_s=time.time() - started,
-            trace_format="direct",
-            usage=usage)
 
     def run(self, *, prompt, task: str, toolkit, executor, max_turns: int = 50, event_bus=None,
             session_dir: Path | None = None, role: str | None = None, environment=None,
@@ -166,7 +131,7 @@ class NativeAgent:
 
 
 def agent_launch(name: str) -> AgentLaunch | None:
-    """Studio's launch settings for the built-in agent; there is no other agent."""
+    """Launch metadata for the built-in agent; there is no other agent."""
     return NativeAgent.workbench_launch if name == "native" else None
 
 

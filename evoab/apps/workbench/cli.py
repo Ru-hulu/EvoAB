@@ -1,9 +1,8 @@
-"""``evoab runs | methods | models | benchmarks | usage | settings | studio`` commands.
+"""``evoab runs | models | benchmarks | usage | settings`` commands.
 
-Each command calls the same :class:`Workbench` method as the matching Studio
-page. ``--json`` prints the exact payload the Studio API returns, for scripts
-and other agents. API keys are read from standard input or an environment
-variable, never from command-line arguments.
+``--json`` prints machine-readable JSON for scripts and agents. API keys are
+read from standard input or an environment variable, never from command-line
+arguments.
 """
 
 from __future__ import annotations
@@ -16,7 +15,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-COMMANDS = ("runs", "methods", "models", "benchmarks", "usage", "settings", "studio")
+COMMANDS = ("runs", "models", "benchmarks", "usage", "settings")
 
 
 def _print_json(value: Any) -> None:
@@ -129,12 +128,6 @@ def _runs_trace(bench, args) -> None:
     if args.json:
         _print_json(trace)
         return
-    if trace.get("kind") == "direct":
-        from evoab.apps.workbench.direct_trace import summary_lines
-        print("\n".join(summary_lines(trace)))
-        for line in (trace.get("ending") or {}).get("chain", []):
-            print("  " + line)
-        return
     t0 = trace["t0"] or 0
     clock = lambda t: f"+{int((t or t0) - t0) // 60:02d}:{int((t or t0) - t0) % 60:02d}"  # noqa: E731
     for stage in trace["stages"]:
@@ -232,80 +225,27 @@ def _target(benchmark: str | None) -> tuple[str | None, str]:
 
 
 def _runs_launch(bench, args) -> None:
-    from evoab.apps.workbench.launcher import preferred_choice
-
     args.integration, profile = _target(args.benchmark)
 
     settings = bench.settings()
-    method, agent = args.method, args.agent
-    if method is None:
-        method, saved_agent = preferred_choice(args.integration, settings.get("default_method"),
-                                               settings.get("default_agent"))
-        agent = agent or saved_agent
-    params = {}
-    for text in args.set or ():
-        name, sep, value = text.partition("=")
-        if not sep:
-            sys.exit(f"--set expects PATH=VALUE, got {text!r}")
-        params[name] = value
     payload = {
         "integration": args.integration,
         "profile": profile,
         "task": args.task,
         "model": args.model or settings.get("default_model"),
         "reasoning_effort": args.effort or settings.get("default_effort") or "low",
-        "method": method,
+        "max_turns": args.max_turns,
+        "tool_style": args.tool_style,
     }
-    if agent is not None:
-        payload["agent"] = agent
     if args.instruction is not None:
         payload["instruction"] = args.instruction
     if args.verifier_model is not None:
         payload["verifier_model"] = args.verifier_model
-    if params:
-        payload["params"] = params
     result = bench.launch(payload)
     if args.json:
         _print_json(result)
     else:
         print(f"launched #{result['short_id']} (launch {result['launch_id']}); follow with: evoab runs show {result['short_id']}")
-
-
-# -- methods ------------------------------------------------------------------
-
-
-def _methods(bench, args) -> None:
-    action = getattr(args, "action", None) or "list"
-    from evoab.cli import selected_integration
-    args.integration = selected_integration(args)
-    if action == "list":
-        items = bench.methods(args.integration)
-        if args.json:
-            _print_json(items)
-            return
-        _table([[m["id"], "+".join(m["act"]), len(m["roles"]), m["label"], m["file"]] for m in items],
-               ["ID", "ACT", "ROLES", "LABEL", "RECIPE"])
-    elif action == "components":
-        catalog = bench.components(args.integration)
-        if args.json:
-            _print_json(catalog)
-            return
-        for slot, items in catalog.items():
-            print(f"{slot}:")
-            for item in items:
-                tools = f" [{', '.join(item['tools'])}]" if item.get("tools") else ""
-                print(f"  {item['id']:20} {item['label']}{tools}")
-    elif action == "validate":
-        from evoab.recipe.compiler import compile_recipe
-        from evoab.recipe.methods import get_method
-        from evoab.envs import load_integration
-        method = get_method(args.recipe)
-        compiled = compile_recipe(method.recipe, load_integration(args.integration).get_integration_spec(),
-                                  base_dir=method.root)
-        for name, role in compiled.roles.items():
-            print(f"{name:12} {'+'.join(role.act):18}"
-                  + (f" delegates={', '.join(role.role.delegates)}" if role.role.delegates else ""))
-        print(f"{method.id}: valid for {args.benchmark or args.integration}")
 
 
 def _runs_stop(bench, args) -> None:
@@ -422,7 +362,7 @@ def _tasks(bench, args) -> None:
              t.get("max_steps") or "—", _clip(t.get("instruction") or "—", 70)] for t in tasks],
            ["TASK", *(["DIMENSION"] if dimensions else []), *(["ROBOT"] if embodiments else []),
             "MAX_STEPS", "INSTRUCTION"])
-    print(f"\nRun one:  evoab run --benchmark {args.benchmark} --task {tasks[0]['task']} --recipe action --model PRESET")
+    print(f"\nRun one:  evoab run --benchmark {args.benchmark} --task {tasks[0]['task']} --model PRESET")
 
 
 def _previews(benchmark: str) -> None:
@@ -494,31 +434,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("run")
     p.add_argument("--round", type=int, help="Full input and output of round N (1-based), as JSON")
     p.set_defaults(handler=_runs_trace)
-    p = runs.add_parser("launch", parents=[common], help="Start a run in the background (same as Studio)")
+    p = runs.add_parser("launch", parents=[common], help="Start a run in the background")
     p.add_argument("--benchmark", required=True, help="libero, libero_pro, calvin or a registered custom benchmark")
     p.add_argument("--task", required=True, help="Task ID as listed by `evoab benchmarks tasks`, e.g. libero_object/pick_up_...")
     p.add_argument("--instruction", help="Override the benchmark task's default instruction")
     p.add_argument("--verifier-model", help="EvoAB model preset for post-run VLM verification (auto-enabled on custom instructions)")
     p.add_argument("--model", help="Model preset (default: the last one launched)")
     p.add_argument("--effort", help="Reasoning effort (default: settings.default_effort or low)")
-    p.add_argument("--method", help="Method id from `evoab methods list` (default: the last one launched)")
-    p.add_argument("--agent", help="Override the method's entry agent runtime (for example native or codex)")
-    p.add_argument("--set", action="append", default=[], metavar="PATH=VALUE",
-                   help="Override a recipe value by dotted path, e.g. --set 'roles.main.action.horizon=[16,32]'")
+    p.add_argument("--max-turns", type=int, default=0, help="Maximum agent turns (0 = until episode ends)")
+    p.add_argument("--tool-style", choices=("full", "compact"), default="full",
+                   help="Tool result presentation style (default: full)")
     p.set_defaults(handler=_runs_launch)
-
-    from evoab.cli import add_target_arguments
-    me = sub.add_parser("methods", help="The method library and its components").add_subparsers(dest="action")
-    p = me.add_parser("list", parents=[common], help="Methods and how they act")
-    add_target_arguments(p)
-    p.set_defaults(handler=_methods)
-    p = me.add_parser("components", parents=[common], help="Building blocks a recipe can name")
-    add_target_arguments(p)
-    p.set_defaults(handler=_methods)
-    p = me.add_parser("validate", parents=[common], help="Compile a method id or recipe file against a benchmark")
-    p.add_argument("recipe")
-    add_target_arguments(p, required=True)
-    p.set_defaults(handler=_methods)
 
     models = sub.add_parser("models", parents=[common], help="Model providers and presets (default: list)")
     models.set_defaults(handler=_models)
@@ -591,18 +517,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str]) -> int:
-    if argv and argv[0] == "studio":
-        from evoab.apps.studio.server import main as studio_main
-        studio_main(argv[1:])
-        return 0
     from evoab.apps.workbench import Workbench, WorkbenchError
 
     args = build_parser().parse_args(argv)
     if args.command == "settings" and not getattr(args, "action", None):
         args.action, args.json, args.runs_root, args.handler = "show", False, None, _settings
-    if args.command == "methods" and not getattr(args, "action", None):
-        args.action, args.json, args.runs_root, args.handler = "list", False, None, _methods
-        args.benchmark = args.robot = args.backend = None
     bench = Workbench(args.runs_root)
     try:
         args.handler(bench, args)

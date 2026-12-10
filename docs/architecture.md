@@ -6,102 +6,74 @@ contributors are in [AGENTS.md](../AGENTS.md); running EvoAB is covered in the
 
 ## Idea
 
-Robot-use agents keep a frozen general-purpose model and differ in the harness
-around it. EvoAB makes the harness out of shared components and expresses every
-method as a **recipe** over them:
+Robot-use agents keep a frozen general-purpose model and interact with the
+robot through a lean tool-calling harness over a unified simulation/hardware
+environment protocol:
 
-| Axis | Choices | Examples |
-|---|---|---|
-| What the model sees | Multi-view RGB, proprioception, calibration; optional depth and perception | `inputs.depth: false`, SAM3 segmentation |
-| How it acts | Any combination of tool calls, code and action chunks; end-effector targets with host-side IK, or joints | `act: [tools]`, `act: [code]` (Code as Policies), `act: [action]` (Astranomy Direct), `act: [tools, code, action]` |
-| Policies | A VLA/WAM or other policy as one callable tool, or none | Connected actor service (`actor_act`) |
-| Roles | One agent, or roles that delegate to each other | Role `delegates` |
-| Experience | Programs carried across episodes | `loop.episodes.carry: [programs]` (RAX) |
-| Context | Fixed prompt and latest tool turn, or a stateless window of frames | per role |
-
-If a paper does not fit, the missing component is added to EvoAB rather than
-special-cased in the method.
-
-Two rules hold everywhere:
-
-1. **An agent acts in exactly three ways, in any combination** (a role's `act`):
-   `tools` (it calls tools), `code` (its programs call the same tools through
-   `run_program`), and `action` (the model itself emits action chunks). Acting
-   only through `action` is the stateless Direct loop; next to `tools` or `code`,
-   the chunk is one more call in the agent's session. There is no fourth way.
-2. **Everything else is a tool.** Motion (`move`), gripper control (`set_gripper`), perception
-   (`locate`) and **policies** are tools reached through `tools` or `code`; motion
-   tools are not "direct control". A policy (a VLA, a world-action
-   model, a scripted or learned controller) maps observations and an instruction
-   to actions behind one actor-service interface (`servers/actor/`), and agents
-   call it as a tool. Adding a policy to an environment means a binding and a
-   checkpoint, never environment-specific tool code. Users can add their own tools
-   the same way.
-
-The recipe specifies inputs, ways of acting, budgets and the loop. Each role's
-ways of acting determine its context. The connected environment supplies the tools.
-The command line selects the run (task,
-services, model, outputs). New capabilities land in the CLI, recipes and SDK
-first; Studio follows later.
+- **Observation & context:** Each tool-calling turn automatically attaches
+  fresh calibrated camera observations (`current_observation`, cached per
+  `state_version`) together with a maintained `robot_state` (`initial_pose` and
+  `now_pose`) and accumulated `located_objects`.
+- **Actions & skills as tools:** Arm motion (`move`), stationary gripper
+  actuation (`set_gripper`), perception (`locate`, supporting single-call
+  multi-target pixel back-projection and optional SAM3 segmentation), episode
+  completion (`finish`), and user-supplied `@tool` functions (`--tools-file`).
+- **Unified simulation evaluation interfaces:** Benchmarks (`libero`,
+  `libero_pro`, `calvin`, `custom`) and robot backends (`embody/`) speak one
+  HTTP v4 episode protocol (`envs/protocol/`) with immutable snapshots,
+  stepwise receipts, and official `native_outcome` evaluation.
 
 ## Layers
 
 The layers follow the System 2 / 1 / 0 split of agentic robotics: the agent
-(model plus harness) reasons, tools and policies are its skills, and the
-environment is the body.
+(model plus harness) reasons, tools are its skills, and the environment is the
+body.
 
 ```
 evoab/
 ├── cli.py config.py session.py __init__.py   entry: CLI, settings, one run, SDK exports
-├── recipe/      recipe schema, compiler, method library, graphs
-├── methods/     tools, code, action: one method.yaml + CARD.md each
-├── agent/       System 2: the built-in agent
-│   ├── loop.py      the model loop over a role's calls
-│   ├── act/         the three ways of acting: code/ (run_program, bridge), action/ (chunks, Direct loop)
-│   ├── context/     prompt assembly
-│   ├── models/      model presets and their client
-│   ├── memory/      programs carried across episodes
-│   └── team/        roles and delegate_<role>
-├── tools/       System 1: model-visible tools (gripper, scene, episode, hybrid policy, @tool)
-├── runtime/     scheduling, resource exclusion, background jobs, replanning
+├── agent/       System 2: the built-in tool-calling agent
+│   ├── loop.py      the model loop over robot tools
+│   ├── context/     prompt assembly and per-turn state/observation context
+│   └── models/      model presets and their client
+├── tools/       System 1: model-visible tools (gripper, scene, episode, @tool)
+├── runtime/     scheduling, resource exclusion and episode stop control
 ├── envs/        Simulation benchmarks and shared episode integration
-│   ├── protocol/    the environment HTTP protocol (snapshots, receipts)
-│   ├── observation/ observation pipeline and ToolPackage proxy
+│   ├── protocol/    the environment HTTP v4 protocol (snapshots, receipts)
+│   ├── observation/ optional ToolPackage observation proxy
 │   └── docker/      benchmark images (pull) and containers (start)
-├── embody/      robot targets, uniform System 0 runtime (`runtime/`), sim/hardware drivers and vendor SDK bindings
-├── servers/     user-run services: actor (VLA/WAM), perception (SAM3), session verifier
-├── records/     artifacts, telemetry and events of a run
-├── apps/        console, Studio, replay and the runs/benchmarks commands (workbench/)
+├── embody/      robot targets, uniform System 0 runtime (`runtime/`), sim/hardware drivers and kinematics
+├── servers/     optional user-run services: perception (SAM3), session verifier
+├── records/     artifacts, telemetry and events of a run (`trajectory.jsonl`)
+├── apps/        workbench CLI (`models`, `images`, `benchmarks`, `robots`, `runs`, `usage`, `settings`)
 └── resources/   prompts the robot agent reads at run time
 ```
 
-`session.py` assembles one run: it compiles the recipe, prepares the episode,
-builds each role's tools and prompt, runs the entry role and finalizes.
-`resources/` holds the prompts the robot agent reads at run time;
-editing them changes method behavior.
+`session.py` assembles one run: it prepares the episode, binds the connected
+environment's tool modules, builds the prompt, runs `NativeAgent` and
+finalizes. `resources/` holds the prompts the robot agent reads at run time.
 
 ## One run
 
-1. Configuration loads the method, applies `--set` overrides and compiles the roles,
-   delegation graph and action settings (`recipe/compiler.py`).
+1. Configuration validates CLI flags / `SessionConfig` (`--max-turns`,
+   `--depth`, `--tool-style`, `--prompt-append`, `--tools-file`, model preset).
    Errors stop the run here, before any service starts.
 2. The environment is started in its Docker container or, on the developer
    path, connected (`--env-url`), and its description supplies arms, cameras,
    calibration, limits and instruction.
-3. All tool and code roles share the episode tools and executor. Their delegation
-   targets and action-chunk interface follow the role graph and ways of acting.
-   `delegate_<role>` tools run another role against the same episode.
-4. The entry role runs: an agent session over its calls (tools, `run_program`
-   for `code`, the chunk tool for `action`), or, when it acts only through
-   `action`, the stateless Direct loop.
+3. The session binds the episode's tool modules (`scene`, `gripper`, `episode`,
+   plus optional `user_tools`) onto the executor.
+4. `NativeAgent` runs the tool-calling loop with per-turn camera observations
+   and maintained state until `finish`, native termination, turn budget, or
+   cancellation.
 5. The run drains outstanding work, finalizes the episode, records the official
-   outcome (never shown to the agent) and writes the run directory.
+   outcome (never shown to the agent) and writes `trajectory.jsonl` in the run
+   directory.
 
 ## Components
 
-`evoab methods components --benchmark X` prints the integration's provider catalog. The bound episode supplies the callable schemas:
+The bound episode supplies the callable schemas:
 
-- **Ways of acting** (`act`): `tools`, `code`, `action`, in any combination ([guide](guide.md#methods-and-recipes)).
 - **Capabilities** (tool modules published by integrations):
 
   | Provider | Tools | Availability or inputs |
@@ -109,10 +81,7 @@ editing them changes method behavior.
   | `gripper` | `move`, `set_gripper`, `check_move_feasibility` where supported | Arm pose goals/holds (`move`), stationary gripper actuation (`set_gripper`), and kinematic checks |
   | `scene` | `view_env_state`, `capture_scene`, `locate`, `get_robot_status` | Cameras, calibration, optional SAM3 URL and live state |
   | `episode` | `finish` | |
-  | `hybrid` | `actor_act`: run a policy (VLA/WAM or Direct) from the actor service | Actor URL, checkpoint and integration binding |
-  | `user_tools` | your `@tool` functions (every environment) | `inputs.tools_file` |
-  | `delegate` | `delegate_<role>` (harness) | Role `delegates` |
-  | `observation` | Shared snapshot and visual insight tools | `published_observations` from the episode |
+  | `user_tools` | your `@tool` functions (every environment) | `--tools-file` |
 
 - **Action representations** (`act: [... action]`): `abs_eef`, `delta_eef` (through
   the environment's IK), `joint_abs`.

@@ -1,1 +1,0 @@
-Use the synchronized camera frames and measured arm states to work toward the manipulation goal. Plan small, deliberate motions, check the next observation, and avoid collisions. Positions are in metres and orientations use unit wxyz quaternions. Each pose refers to the grasp site identified in the environment description.

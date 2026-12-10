@@ -15,6 +15,9 @@ from evoab.agent.context.prompt import get_prompt_builder
 
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 REASONING_EFFORTS: tuple[str, ...] = get_args(ReasoningEffort)
+ToolStyle = Literal["full", "compact"]
+ResourceScheduling = Literal["per-resource", "global-serial"]
+ExecutionMode = Literal["parallel", "replanning"]
 
 
 def _nonnegative(value: str) -> int:
@@ -34,6 +37,17 @@ def _positive(value: str) -> int:
 def runtime_env(name, default=None):
     """Read a setting from the product's environment-variable namespace."""
     return os.environ.get("EVOAB_" + name, default)
+
+
+def check_depth_input(depth: bool | None, description: Any) -> None:
+    """Fail when a connected environment disagrees with an explicit depth setting."""
+    cameras = getattr(getattr(description, "environment", None), "cameras", None) or ()
+    actual = {getattr(camera, "has_depth", None) for camera in cameras} - {None}
+    if depth is not None and actual and actual != {depth}:
+        raise ValueError(
+            f"the run sets depth={str(depth).lower()}, but the environment "
+            f"{'provides' if True in actual else 'does not provide'} depth; start it to match"
+        )
 
 
 def resolve_config(args, parser, integration_spec, argv=()):
@@ -60,13 +74,38 @@ def resolve_settings(args, integration_spec, *, explicit=(), agent_enabled=True)
         args.telemetry = "debug"
     from evoab.records import default_runs_root
     args.output_dir = str(Path(args.output_dir or default_runs_root()).expanduser())
-    resolve_recipe(args, integration_spec, explicit=explicit)
+
+    # Single-agent tool-calling defaults.
+    args.agent_backend = "native" if agent_enabled else None
+    args.max_turns = int(getattr(args, "max_turns", 0) or 0)
+    if args.max_turns < 0:
+        raise ValueError("--max-turns must be nonnegative")
+    args.tool_style = getattr(args, "tool_style", None) or "full"
+    if args.tool_style not in {"full", "compact"}:
+        raise ValueError(f"--tool-style must be 'full' or 'compact', got {args.tool_style!r}")
+    args.tool_return_mode = "immediate"
+    args.resource_scheduling = getattr(args, "resource_scheduling", None) or "per-resource"
+    if args.resource_scheduling not in {"per-resource", "global-serial"}:
+        raise ValueError(f"--resource-scheduling must be 'per-resource' or 'global-serial', got {args.resource_scheduling!r}")
+    args.execution_mode = getattr(args, "execution_mode", None)
+    if args.execution_mode is not None and args.execution_mode not in {"parallel", "replanning"}:
+        raise ValueError(f"--execution-mode must be 'parallel' or 'replanning', got {args.execution_mode!r}")
+    args.depth = getattr(args, "depth", None)
+    args.prompt_append = (getattr(args, "prompt_append", None) or "").strip()
+    args.initial_observation = bool(getattr(args, "initial_observation", False))
+    raw_tools_file = getattr(args, "tools_file", None)
+    if raw_tools_file:
+        from evoab.tools.user import load_tools, resolve_file
+        resolved_tools = resolve_file(str(raw_tools_file), None)
+        load_tools(resolved_tools)
+        args.tools_file = str(resolved_tools)
+    else:
+        args.tools_file = None
+
     if not agent_enabled:
-        args.agent_backend, args.model = None, None
-    if agent_enabled:
-        if not getattr(args, "model", None):
-            raise ValueError(f"--model is required (or pin roles.{args.recipe.loop.entry}.brain.model "
-                             f"in method {args.recipe_id!r})")
+        args.model = None
+    elif not getattr(args, "model", None):
+        raise ValueError("--model is required")
     if getattr(args, "robot", None) and not args.env_url:
         raise ValueError("Robot runs require an explicit --env-url")
     if getattr(args, "episode_instance_id", None) and not getattr(args, "robot", None):
@@ -76,7 +115,6 @@ def resolve_settings(args, integration_spec, *, explicit=(), agent_enabled=True)
     if args.env_url is None and not local:
         args.env_url = runtime_env("ENV_URL")
     for name in (
-        "action_model_url",
         "sam3_url",
         "obs_pipeline",
     ):
@@ -93,7 +131,7 @@ def resolve_settings(args, integration_spec, *, explicit=(), agent_enabled=True)
         timeout = getattr(args, "verifier_timeout_s", 30)
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("--verifier-timeout-s must be positive and finite")
-    for name in ("env_url", "action_model_url", "sam3_url", "verifier_url"):
+    for name in ("env_url", "sam3_url", "verifier_url"):
         value = getattr(args, name, None)
         if value:
             try:
@@ -113,11 +151,8 @@ def resolve_settings(args, integration_spec, *, explicit=(), agent_enabled=True)
                 )
     if args.env_url and urlsplit(args.env_url).scheme not in {"http", "https"}:
         raise ValueError("--env-url must be a prepared episode HTTP(S) URL")
-    if getattr(args, "robot", None):
-        if local:
-            raise ValueError("Robot runs attach to a prepared service and cannot deploy a container")
-        if args.recipe.loop.episodes.repeat > 1:
-            raise ValueError("A prepared robot service provides a single episode")
+    if getattr(args, "robot", None) and local:
+        raise ValueError("Robot runs attach to a prepared service and cannot deploy a container")
     if local and args.env_url:
         raise ValueError("A managed environment and --env-url (including EVOAB_ENV_URL) are mutually exclusive")
     if not args.env_url and not local:
@@ -134,54 +169,20 @@ def resolve_settings(args, integration_spec, *, explicit=(), agent_enabled=True)
     if agent_enabled:
         # The built-in agent: --model names a model preset (evoab models).
         NativeAgent.validate_config(args, explicit)
-        from evoab.agent.team.roles import validate_roles
-        validate_roles(args)
     get_prompt_builder(args.integration)
     integration_spec.validate_cli(args)
     return args
 
 
-def resolve_recipe(args, integration_spec, *, explicit=()):
-    """Load, override and compile the run's method onto ``args`` (no services opened)."""
-    from evoab.recipe.compiler import apply_to_args, compile_recipe
-    from evoab.recipe.methods import get_method
-    from evoab.recipe.schema import parse_assignment, with_overrides
-
-    reference = getattr(args, "recipe", None) or integration_spec.default_recipe
-    if not isinstance(reference, str):
-        raise ValueError("recipe must name a method id or a recipe file")
-    method = get_method(reference)
-    overrides = dict(getattr(args, "recipe_overrides", None) or {})
-    for text in getattr(args, "set", None) or ():
-        path, value = parse_assignment(text)
-        overrides[path] = value
-    recipe = with_overrides(method.recipe, overrides)
-    compiled = compile_recipe(recipe, integration_spec, base_dir=method.root)
-    apply_to_args(args, compiled, explicit=set(explicit))
-    args.recipe_source = method.source
-    args.recipe_overrides = overrides
-    episodes = recipe.loop.episodes
-    experience = getattr(args, "experience_dir", None)
-    if episodes.carry and not experience:
-        experience = str(Path(args.output_dir) / "experience" / recipe.id / args.integration)
-    args.experience_dir = str(Path(experience).expanduser().resolve()) if experience else None
-
 def public_config(args) -> dict:
     from urllib.parse import urlsplit, urlunsplit
 
-    # Compiled objects are summarized; the full recipe is saved as recipe.json in the run directory.
-    hidden = {"print_config", "validate_config", "recipe", "compiled_recipe", "direct_config"}
+    hidden = {"print_config", "validate_config"}
     result = {
         k: str(v) if isinstance(v, Path) else v
         for k, v in vars(args).items()
         if k not in hidden and not k.startswith("_")
     }
-    if getattr(args, "recipe_id", None):
-        result["recipe"] = args.recipe_id
-        result["roles"] = sorted(args.compiled_recipe.roles)
-    if getattr(args, "direct_config", None) is not None:
-        from dataclasses import asdict
-        result["direct_config"] = asdict(args.direct_config)
     # URLs may contain credentials or query tokens; strip them from all configuration output.
     for name, value in result.items():
         if (name.endswith("_url") or name.endswith("_endpoint")) and value:
@@ -216,16 +217,18 @@ class SessionConfig(BaseModel):
     # The benchmark's options, e.g. {"task": "libero_spatial/pick_up_...", "seed": 0}.
     benchmark_options: dict[str, Any] = Field(default_factory=dict, repr=False)
     instruction: str | None = None
-    action_model_url: str | None = None
     sam3_url: str | None = None
     obs_pipeline: Path | None = None
     output_dir: Path | None = None
     episode_timeout_s: int = Field(default=10800, ge=0)
-    # Method id or recipe file; None uses the benchmark's default method.
-    recipe: str | None = None
-    # Dotted recipe paths or declared parameter names, e.g. {"horizon": "3:10"}.
-    recipe_overrides: dict[str, Any] = Field(default_factory=dict)
-    experience_dir: Path | None = None
+    max_turns: int = Field(default=0, ge=0)
+    depth: bool | None = None
+    tool_style: ToolStyle = "full"
+    prompt_append: str = ""
+    tools_file: Path | None = None
+    initial_observation: bool = False
+    resource_scheduling: ResourceScheduling = "per-resource"
+    execution_mode: ExecutionMode | None = None
     telemetry: Literal["off", "standard"] = "standard"
     debug: bool = False
 

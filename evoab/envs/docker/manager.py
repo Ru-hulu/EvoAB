@@ -121,13 +121,11 @@ def deploy(args, adapter):
 
 
 def evaluator_entry():
-    """Private process entry: resolved secrets travel through stdin, never argv or disk."""
+    """Private process entry: resolved settings travel through stdin, never argv or disk."""
     from argparse import Namespace
     from evoab.session import run
     from evoab.records.telemetry.logging import configure_logging
-    from evoab.recipe.compiler import restore_compiled
     args = Namespace(**json.load(sys.stdin))
-    restore_compiled(args)
     configure_logging(args.log_level)
     run(args)
 
@@ -140,18 +138,12 @@ def run_evaluation(args):
     output, run_id = output_directory(args, args.integration)
     args._session_dir = str(output)
     child = None
-    monitor = None
     obs_proxy = None
     service = Deployment(args, adapter, output, run_id) if adapter is not None else None
     status = dict(state='deploying', episode_exit_code=None)
     code = 1
     with cancellation_signals():
         try:
-            if getattr(args, 'monitor', False):
-                from evoab.apps.web.runtime import LiveMonitor
-                monitor = LiveMonitor(args, output).start()
-                monitor.update(state='deploying')
-                args._monitor_parent = True
             if service is not None:
                 args.run_id = run_id
                 service.start()
@@ -173,13 +165,10 @@ def run_evaluation(args):
                 args.env_url = obs_proxy.url
                 args._obs_proxied = True
                 status['obs_proxy_url'] = obs_proxy.url
-            if monitor is not None:
-                monitor.attach(args.env_url)
             # The episode runs in an EvoAB child process; resolved settings travel through stdin.
             command = [sys.executable, '-c',
                 'from evoab.envs.docker.manager import evaluator_entry; evaluator_entry()']
-            from evoab.recipe.compiler import portable_args
-            input_data = json.dumps(portable_args(args), default=str).encode()
+            input_data = json.dumps(vars(args), default=str).encode()
             child = OwnedProcess(command, log_path=None, shutdown_timeout=args.shutdown_timeout_s)
             # Parent survives episode timeout to release its own environment process group.
             child.start(input_data=input_data)
@@ -217,7 +206,5 @@ def run_evaluation(args):
                     service.close()
                 status['episode_exit_code'] = code
                 write_json_atomic(output / 'supervisor.json', status)
-                if monitor is not None:
-                    monitor.close(status['state'], status.get('error'))
     print(f'Run artifacts: {output}', flush=True)
     return code if code >= 0 else 128 - code

@@ -703,12 +703,9 @@ class UniformRobotRuntimeTests(unittest.TestCase):
             self.assertFalse(spec.allow_automatic_retry)
             bad_args = SimpleNamespace(
                 deploy=True,
-                action_model_url=None,
-                action_model_checkpoint_sha256=None,
                 sam3_url=None,
                 run_id=None,
                 task=None,
-                vla_review_model=None,
                 model=None,
             )
             with self.assertRaises(ValueError):

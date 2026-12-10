@@ -20,7 +20,7 @@ def build_hardware_integration_spec(backend: RobotBackend):
 
     def validate(args):
         validate_gripper_cli(args)
-        if args.deploy or args.action_model_url:
+        if args.deploy:
             raise ValueError(
                 f"{backend.robot} hardware requires a prepared --env-url and local EvoAB control"
             )
