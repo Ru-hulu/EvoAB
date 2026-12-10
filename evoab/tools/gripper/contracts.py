@@ -21,7 +21,6 @@ from evoab.envs.protocol.contracts import (
 class MoveTarget(Contract):
     arm: str
     pose: tuple[FiniteFloat, FiniteFloat, FiniteFloat, FiniteFloat, FiniteFloat, FiniteFloat]
-    gripper: FiniteFloat | None = Field(default=None, ge=0, le=1)
 
 
 class MotionParameters(Contract):
