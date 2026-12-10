@@ -56,6 +56,9 @@ class OpenArmDoraConfig(BaseModel):
     orientation_tolerance_rad: FiniteFloat = Field(default=0.1, ge=0.02, le=0.5)
     gripper_closed_rad: FiniteFloat = 0.0
     gripper_open_rad: FiniteFloat = -math.pi / 4
+    left_gripper_open_rad: FiniteFloat | None = None
+    right_gripper_open_rad: FiniteFloat | None = None
+    gravity_feedforward_max_rad: FiniteFloat = Field(default=0.10, ge=0.0, le=0.25)
     max_episode_steps: int = Field(default=200, gt=0, le=5000)
     workspace: dict[Literal["left", "right"], Workspace] = Field(default_factory=dict)
 
@@ -125,14 +128,21 @@ class OpenArmDoraDriver:
             },
         )
 
-    def opening_from_rad(self, rad: float) -> float:
-        span = self.config.gripper_open_rad - self.config.gripper_closed_rad
+    def _open_rad(self, side: str | None = None) -> float:
+        if side == "left" and self.config.left_gripper_open_rad is not None:
+            return self.config.left_gripper_open_rad
+        if side == "right" and self.config.right_gripper_open_rad is not None:
+            return self.config.right_gripper_open_rad
+        return self.config.gripper_open_rad
+
+    def opening_from_rad(self, rad: float, side: str | None = None) -> float:
+        span = self._open_rad(side) - self.config.gripper_closed_rad
         return min(1.0, max(0.0, (rad - self.config.gripper_closed_rad) / span))
 
-    def rad_from_opening(self, opening: float) -> float:
+    def rad_from_opening(self, opening: float, side: str | None = None) -> float:
         clamped = min(1.0, max(0.0, opening))
         return self.config.gripper_closed_rad + clamped * (
-            self.config.gripper_open_rad - self.config.gripper_closed_rad
+            self._open_rad(side) - self.config.gripper_closed_rad
         )
 
     def _status_path(self, side: str) -> Path:
@@ -237,10 +247,11 @@ class OpenArmDoraDriver:
             arms[side] = ArmSample(
                 joints=joints,
                 pose=None,
-                gripper=self.opening_from_rad(finger_rad),
+                gripper=self.opening_from_rad(finger_rad, side),
                 gripper_measured=True,
                 metadata={
                     "finger_rad": finger_rad,
+                    "command_joints": [float(v) for v in (report.get("command_positions") or positions)[:7]],
                     "mode": mode,
                     **({"velocities": vel_list} if vel_list else {}),
                 },
@@ -298,8 +309,37 @@ class OpenArmDoraDriver:
             target = command.arms[side]
             if target.joints is None or len(target.joints) != 7:
                 raise DispatchRefused(f"OpenArm {side} requires seven joint targets")
-            desired = [float(v) for v in target.joints] + [self.rad_from_opening(target.gripper)]
-            measured = [*before.arms[side].joints, float(before.arms[side].metadata["finger_rad"])]
+            joints_tgt = [float(v) for v in target.joints]
+            cmd_q = before.arms[side].metadata.get("command_joints")
+            ff_lim = self.config.gravity_feedforward_max_rad
+            if isinstance(cmd_q, list) and len(cmd_q) == 7 and ff_lim > 0:
+                joints_tgt = [
+                    j + max(-ff_lim, min(ff_lim, cq - mq))
+                    for j, cq, mq in zip(joints_tgt, cmd_q, before.arms[side].joints)
+                ]
+            j_lim = self.config.max_joint_step_rad * 0.95
+            deltas = [j - m for j, m in zip(joints_tgt, before.arms[side].joints)]
+            peak = max((abs(d) for d in deltas), default=0.0)
+            if peak > j_lim:
+                scale = j_lim / peak
+                joints_tgt = [m + d * scale for m, d in zip(before.arms[side].joints, deltas)]
+            prev = self._previous_targets.get(side)
+            if prev is not None:
+                pdeltas = [j - pv for j, pv in zip(joints_tgt, prev[:7])]
+                ppeak = max((abs(d) for d in pdeltas), default=0.0)
+                if ppeak > j_lim:
+                    pscale = j_lim / ppeak
+                    joints_tgt = [pv + d * pscale for pv, d in zip(prev[:7], pdeltas)]
+
+            cur_f = float(before.arms[side].metadata["finger_rad"])
+            f_tgt = self.rad_from_opening(target.gripper, side)
+            g_lim = self.config.max_gripper_step_rad * 0.95
+            f_tgt = cur_f + max(-g_lim, min(g_lim, f_tgt - cur_f))
+            if prev is not None:
+                f_tgt = prev[7] + max(-g_lim, min(g_lim, f_tgt - prev[7]))
+
+            desired = [*joints_tgt, f_tgt]
+            measured = [*before.arms[side].joints, cur_f]
             if any(abs(v - m) > lim for v, m, lim in zip(desired, measured, limits)):
                 raise DispatchRefused(f"OpenArm {side} target exceeds per-step motor limit")
             if side in self._previous_targets and any(
