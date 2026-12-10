@@ -374,15 +374,13 @@ class GripperTools(ToolProvider):
                         "stop_reason": stop_reason, "steps_executed": reply.state_after.native_steps - reply.state_before.native_steps}
             return self.action_output(reply.model_copy(update={"feedback": feedback}), facts=facts)
         if isinstance(request, StationaryRequest):
-            cameras = [camera.name for camera in self.episode.description.environment.cameras if camera.role == "scene"][:1]
-            return self._run_motion_program(request, "stationary", cameras=cameras or None)
-        return self._run_motion_program(request, "move",
-                                        cameras=self._action_cameras([target.arm for target in request.targets]))
+            return self._run_motion_program(request, "stationary", cameras=None)
+        return self._run_motion_program(request, "move", cameras=None)
 
     def set_gripper(self, targets, max_steps=None):
         request, opening_feedback = self._gripper_request(targets, max_steps)
         return self._run_motion_program(request, "stationary",
-                                        cameras=self._action_cameras(request.arms),
+                                        cameras=None,
                                         opening_feedback=opening_feedback)
 
     def check_move_feasibility(self, **arguments) -> ToolOutput:
@@ -405,11 +403,3 @@ class GripperTools(ToolProvider):
         elif not reaches_goal:
             evidence["failure"] = {"reason": "step_budget_exhausted"}
         return ToolOutput(extra=evidence)
-
-    def _action_cameras(self, arms):
-        cameras = self.episode.description.environment.cameras
-        scene = [camera.name for camera in cameras if camera.role == "scene"]
-        wrists = [camera.name for camera in cameras
-                  if camera.role == "wrist" and (len(self.episode.description.environment.arms) == 1
-                                                 or any(arm in camera.name for arm in arms))]
-        return scene[:1] + wrists or [camera.name for camera in cameras[:1]]

@@ -14,6 +14,11 @@ PIXEL = schema({
     "y_px": {"type": "integer", "minimum": 0,
              "description": "Vertical pixel coordinate: row increasing downward from the top edge; less than height_px."},
 }, ("x_px", "y_px"))
+PIXEL_TARGET = schema({
+    "target": {"type": "string", "minLength": 1,
+               "description": "Short name of the object or feature to add or update in located_objects."},
+    "points": {"type": "array", "items": PIXEL, "minItems": 1, "maxItems": 4},
+}, ("target", "points"))
 NAMES = ("view_env_state", "capture_scene", "locate", "get_robot_status")
 
 
@@ -45,13 +50,28 @@ def tool_specs(cameras, *, segmentation_enabled=True, depth_cameras=None, calibr
             if depth_cameras else "Read completed RGB/state records without advancing physics. Calibration may be unavailable; use capture_scene for calibrated geometry. step=-1 selects the latest record; step=0 the initial record.",
             schema({"step": {"type": "integer", "minimum": -1, "default": -1}, "cameras": views}), True),
         ToolSpec("capture_scene",
-            "Freeze RGB, depth and calibration from one state without advancing action steps. Pass the returned immutable snapshot_id to the declared feature-localization tool; RGB is attached."
-            if depth_cameras else "Freeze RGB and calibration from one state without advancing action steps. RGB is attached; use its immutable snapshot_id for localization. Calibration belongs to each returned image grid.",
+            "Explicitly freeze RGB, depth and calibration from one state without advancing action steps. "
+            "Every model turn already includes fresh calibrated camera observations and current_observation.snapshot_id (and locate defaults to it automatically), "
+            "so do not call capture_scene on Round 1 or after move/set_gripper; use it only when replanning requires a new capture or on live hardware when the scene changed without robot motion."
+            if depth_cameras else
+            "Explicitly freeze RGB and calibration from one state without advancing action steps. "
+            "Every model turn already includes fresh camera observations and current_observation.snapshot_id; call capture_scene only when replanning requires a new capture or when the scene changed without robot motion.",
             schema({"cameras": views}), True),
     ]
     methods, properties, descriptions = [], {}, []
     if depth_cameras:
         properties["points"] = {"type": "array", "items": PIXEL, "minItems": 1, "maxItems": 4}
+        properties["targets"] = {
+            "type": "array",
+            "items": PIXEL_TARGET,
+            "minItems": 1,
+            "maxItems": 12,
+            "description": (
+                "Batch 1–12 {target, points} objects on the same camera and snapshot in a single method=pixels call, "
+                "returning one combined numbered overlay image (T1.1, T2.1, ...) and updating all targets in located_objects. "
+                "Do not combine with top-level target or points."
+            ),
+        }
     if segmentation_enabled:
         methods.append("segment")
         properties.update(prompt={"type": "string"}, point=PIXEL,
@@ -68,7 +88,9 @@ def tool_specs(cameras, *, segmentation_enabled=True, depth_cameras=None, calibr
     if depth_cameras:
         methods.append("pixels")
         descriptions.insert(0,
-            "Locate a feature in a snapshot from the declared scene-capture tool. method=pixels accepts 1–4 interior surface samples as points=[{x_px,y_px},...]. "
+            "Locate one or more features in an immutable calibrated snapshot (omit snapshot_id to use the current turn's presented current_observation.snapshot_id, or pass any snapshot_id returned by move, set_gripper, or capture_scene). "
+            "For method=pixels, prefer targets=[{target, points:[{x_px,y_px},...]}, ...] to localize multiple objects on the same camera in a single call with one combined overlay; "
+            "for a single object, pass target + points (1–4 interior surface samples). "
             "Inspect geometry.valid and geometry.valid_count; "
             "geometry.points_xyz corresponds to geometry.input_pixels for valid entries only.")
         if not segmentation_enabled:
@@ -118,23 +140,26 @@ def tool_specs(cameras, *, segmentation_enabled=True, depth_cameras=None, calibr
             ),
         }
         descriptions.append(
-            "Pass target (object or feature name) to add or update its entry in the context's located_objects table; "
-            "target is required for pixels and triangulate"
+            "Pass target (or targets for batched method=pixels) to add or update entries in the context's located_objects table; "
+            "target is required for single-target pixels and triangulate"
             + (", and method=segment defaults target to prompt." if segmentation_enabled else ".")
         )
         description = (
             " ".join(descriptions) + " Geometry does not establish object identity or a safe grasp point."
             if depth_cameras else
-            "Locate a feature in one immutable captured snapshot. Coordinates start at top-left. "
+            "Locate a feature in one immutable calibrated snapshot (omit snapshot_id to use the current turn's presented snapshot). Coordinates start at top-left. "
             + " ".join(descriptions) + " Geometry does not establish a safe grasp point.")
-        required_fields = ["method", "snapshot_id"]
+        required_fields = ["method"]
         if "triangulate" not in methods:
             required_fields.append("camera")
-        if not segmentation_enabled:
-            required_fields.append("target")
         specs.append(ToolSpec("locate", description,
             schema({"method": {"type": "string", "enum": methods},
-                    "snapshot_id": {"type": "string", "minLength": 1}, "camera": camera,
+                    "snapshot_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional immutable snapshot ID; omit to automatically use the current turn's presented current_observation.snapshot_id.",
+                    },
+                    "camera": camera,
                     **properties}, tuple(required_fields)), True))
     return specs
 

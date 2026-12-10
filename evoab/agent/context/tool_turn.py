@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from nanobot.agent.context_governance import ContextGovernor, ModelRequestState
@@ -326,14 +327,11 @@ def _normalize_target_key(name: Any) -> str | None:
     return normalized or None
 
 
-def _extract_locate_entry(payload: Mapping[str, Any]) -> tuple[str, int | None, dict[str, Any]] | None:
-    """Normalize a successful locate payload into one maintained located_objects entry."""
+def _extract_locate_entries(payload: Mapping[str, Any]) -> list[tuple[str, int | None, dict[str, Any]]]:
+    """Normalize a successful locate payload into zero or more maintained located_objects entries."""
     method = payload.get("method")
     if method not in ("pixels", "segment", "triangulate"):
-        return None
-    key = _normalize_target_key(payload.get("target") or (payload.get("prompt") if method == "segment" else None))
-    if key is None:
-        return None
+        return []
     raw_version = payload.get("state_version")
     state_version = raw_version if isinstance(raw_version, int) and not isinstance(raw_version, bool) else None
     snapshot_id = payload.get("snapshot_id")
@@ -345,14 +343,41 @@ def _extract_locate_entry(payload: Mapping[str, Any]) -> tuple[str, int | None, 
     if isinstance(snapshot_id, str) and snapshot_id:
         base["snapshot_id"] = snapshot_id
 
+    if method == "pixels" and isinstance(payload.get("targets"), list):
+        entries: list[tuple[str, int | None, dict[str, Any]]] = []
+        for item in payload["targets"]:
+            if not isinstance(item, Mapping):
+                continue
+            key = _normalize_target_key(item.get("target"))
+            geometry = item.get("geometry")
+            if key is None or not isinstance(geometry, Mapping):
+                continue
+            valid_count = geometry.get("valid_count")
+            median = geometry.get("median_xyz")
+            if not isinstance(valid_count, int) or valid_count <= 0 or median is None:
+                continue
+            entry: dict[str, Any] = {"frame": "world", **base, "position_m": median}
+            if isinstance(geometry.get("bounds_xyz"), Mapping):
+                entry["bounds_m"] = dict(geometry["bounds_xyz"])
+            if isinstance(geometry.get("z_percentiles"), Mapping):
+                entry["z_m"] = dict(geometry["z_percentiles"])
+            if isinstance(geometry.get("points_xyz"), list) and geometry["points_xyz"]:
+                entry["points_m"] = geometry["points_xyz"]
+            entries.append((key, state_version, entry))
+        return entries
+
+    key = _normalize_target_key(payload.get("target") or (payload.get("prompt") if method == "segment" else None))
+    if key is None:
+        return []
+
     if method == "pixels":
         geometry = payload.get("geometry")
         if not isinstance(geometry, Mapping):
-            return None
+            return []
         valid_count = geometry.get("valid_count")
         median = geometry.get("median_xyz")
         if not isinstance(valid_count, int) or valid_count <= 0 or median is None:
-            return None
+            return []
         entry = {"frame": "world", **base, "position_m": median}
         if isinstance(geometry.get("bounds_xyz"), Mapping):
             entry["bounds_m"] = dict(geometry["bounds_xyz"])
@@ -360,11 +385,11 @@ def _extract_locate_entry(payload: Mapping[str, Any]) -> tuple[str, int | None, 
             entry["z_m"] = dict(geometry["z_percentiles"])
         if isinstance(geometry.get("points_xyz"), list) and geometry["points_xyz"]:
             entry["points_m"] = geometry["points_xyz"]
-        return key, state_version, entry
+        return [(key, state_version, entry)]
 
     if method == "segment":
         if payload.get("found") is not True:
-            return None
+            return []
         geometry = payload.get("geometry")
         has_3d = (
             isinstance(geometry, Mapping)
@@ -380,18 +405,18 @@ def _extract_locate_entry(payload: Mapping[str, Any]) -> tuple[str, int | None, 
         elif isinstance(payload.get("box"), list) and len(payload["box"]) == 4:
             entry = {"frame": "image", **base}
         else:
-            return None
+            return []
         if isinstance(payload.get("box"), list) and len(payload["box"]) == 4:
             entry["box_xyxy"] = payload["box"]
         if isinstance(payload.get("score"), (int, float)) and not isinstance(payload.get("score"), bool):
             entry["score"] = payload["score"]
-        return key, state_version, entry
+        return [(key, state_version, entry)]
 
     # method == "triangulate"
     geometry = payload.get("geometry")
     if isinstance(geometry, Mapping):
         if geometry.get("valid") is not True or geometry.get("point_xyz") is None:
-            return None
+            return []
         observations = payload.get("observations")
         cameras = [
             item["camera"] for item in observations
@@ -401,7 +426,7 @@ def _extract_locate_entry(payload: Mapping[str, Any]) -> tuple[str, int | None, 
         if cameras:
             entry["cameras"] = cameras
         entry["position_m"] = geometry["point_xyz"]
-        return key, state_version, entry
+        return [(key, state_version, entry)]
 
     batch = payload.get("points")
     if isinstance(batch, list) and batch:
@@ -414,13 +439,13 @@ def _extract_locate_entry(payload: Mapping[str, Any]) -> tuple[str, int | None, 
             and item["geometry"].get("point_xyz") is not None
         ]
         if not valid_points:
-            return None
+            return []
         entry = {"frame": "world", **base, "points_m": valid_points}
         if isinstance(payload.get("table_plane"), Mapping):
             entry["table_plane"] = dict(payload["table_plane"])
-        return key, state_version, entry
+        return [(key, state_version, entry)]
 
-    return None
+    return []
 
 
 def latest_located_objects(messages: list[Message]) -> dict[str, dict[str, Any]]:
@@ -456,10 +481,8 @@ def latest_located_objects(messages: list[Message]) -> dict[str, dict[str, Any]]
         payload = _decode_tool_payload(message.get("content"))
         if payload is None:
             continue
-        extracted = _extract_locate_entry(payload)
-        if extracted is None:
-            continue
-        _merge(*extracted)
+        for entry in _extract_locate_entries(payload):
+            _merge(*entry)
     return objects
 
 
@@ -511,6 +534,25 @@ async def no_history_summary(history: list[Message], previous_summary: str | Non
     return None
 
 
+def turn_observation_message(metadata: Mapping[str, Any], images: Sequence[Any]) -> Message:
+    """Build one user message carrying the current turn's frozen observation metadata and RGB images."""
+    from nanobot.utils.helpers import build_image_content_blocks
+    from evoab.agent.calls import encode_model_image
+
+    snapshot_id = metadata.get("snapshot_id")
+    blocks: list[dict[str, Any]] = [
+        {"type": "text", "text": json.dumps({"current_observation": dict(metadata)}, ensure_ascii=False)},
+    ]
+    for image in images:
+        data, mime = encode_model_image(image.data, image.mime_type)
+        caption = image.caption or (
+            f"(current view: {image.name or 'camera'}, snapshot_id={snapshot_id})"
+            if snapshot_id else f"(current view: {image.name or 'camera'})"
+        )
+        blocks += build_image_content_blocks(data, mime, image.name or "image", caption)
+    return {"role": "user", "content": blocks}
+
+
 class ToolTurnContext(ContextGovernor):
     """Project each request before SDK normalization, budget checks and retries."""
 
@@ -521,12 +563,14 @@ class ToolTurnContext(ContextGovernor):
         arm_control_frames: Mapping[str, str] | None = None,
         initial_robot_state: Mapping[str, Any] | None = None,
         current_robot_state: Mapping[str, Any] | None = None,
+        observation_provider: Callable[[], tuple[dict[str, Any], list[Any]] | None] | None = None,
     ) -> None:
         super().__init__()
         self.initial_messages = initial
         self.arm_control_frames = dict(arm_control_frames or {})
         self.initial_robot_state = dict(initial_robot_state) if _is_pose_snapshot(initial_robot_state) else None
         self.current_robot_state = dict(current_robot_state) if _is_pose_snapshot(current_robot_state) else None
+        self.observation_provider = observation_provider
 
     async def prepare_request(
         self, state: ModelRequestState, messages: list[Message], *,
@@ -539,5 +583,10 @@ class ToolTurnContext(ContextGovernor):
             initial_robot_state=self.initial_robot_state,
             current_robot_state=self.current_robot_state,
         )
+        if self.observation_provider is not None:
+            provided = await asyncio.to_thread(self.observation_provider)
+            if provided is not None:
+                obs_metadata, obs_images = provided
+                window = [*window, turn_observation_message(obs_metadata, obs_images)]
         # A provider continuation could bring older turns back into the request.
         return await super().prepare_request(state, window, tool_definitions=tool_definitions, transcript=None)

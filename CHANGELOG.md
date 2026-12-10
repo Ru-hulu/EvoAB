@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Automatically attach fresh calibrated camera observations (`current_observation`
+  with all available camera views and immutable `snapshot_id`, cached per
+  `state_version`) to every tool-calling model request via `ToolTurnContext`,
+  suppressing duplicate raw camera attachments on `move`/`set_gripper`/`capture_scene`
+  while preserving `locate` overlays and enforcing depth completeness in
+  `Episode.observation()`.
+- Make `locate`'s `snapshot_id` optional (defaulting to the current turn's
+  presented `current_observation.snapshot_id`) and add single-call multi-target
+  batching `targets=[{target, points}, ...]` for `locate(method="pixels")`,
+  returning one combined color-coded overlay image (`T1.1`, `T2.1`, ...) and
+  updating every localized target in `located_objects`.
+
 - Surface `nearest_feasible_pose` from backend `solve_goal_region` diagnostics
   directly on `goal_recovery` and `stop_evidence` whenever stepwise `move`
   stops on IK/branch rejection without an in-tolerance execution goal, giving

@@ -14,9 +14,15 @@ dependent motion. Calling move with no targets holds measured arm poses and
 existing gripper commands while consuming control steps; use it only for
 justified settling, then inspect the result.
 
-Initial input and completed actions include RGB images and measured robot state.
-Use capture_scene for fresh or additional camera views without advancing control
-steps, including after image publication failure. Omit cameras for all views.
+Every model request automatically includes current_observation with fresh
+calibrated RGB images from all available cameras and their immutable
+snapshot_id, alongside maintained robot_state and located_objects. Do not call
+capture_scene on Round 1 or after move/set_gripper just to view or localize the
+current scene; call locate directly (snapshot_id defaults to the current turn's
+presented snapshot, and method=pixels accepts targets=[{target,points},...] to
+localize multiple objects on one camera in a single call with one combined
+overlay). Use capture_scene only when replanning requires a new capture or on
+live hardware if the scene changed without robot motion.
 Read observation.artifact_ref for the stored snapshot JSON; it preserves original
 image calibration. Read each RGB file directly from
 observation.cameras[name].image_path, including when older inline images have left
