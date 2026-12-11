@@ -113,8 +113,10 @@ def tool_specs(arms, *, opening_models=None, parameters: MotionParameters | None
     gripper_targets = {"type": "array", "minItems": 1, "maxItems": len(arms), "items": gripper_target_item}
     gripper_budget = {
         "type": "integer", "minimum": 1, "maximum": 40,
-        "description": "Control-step budget for stationary gripper actuation. Defaults to 6. "
-                       "Gripper changes normally execute the requested budget; budget completion does not guarantee opening arrival or a grasp.",
+        "description": "Control-step budget for stationary gripper actuation. Defaults to 24. "
+                       "Finishes early with opening_reached when every target opening is within tolerance, "
+                       "or opening_stalled when every remaining gripper stops making opening progress; "
+                       "otherwise runs until max_steps.",
     }
 
     return [
@@ -129,7 +131,7 @@ def tool_specs(arms, *, opening_models=None, parameters: MotionParameters | None
             "Set gripper to 'close' to grasp (maintains full closing drive even if an object stops the fingers before closing fully) or 'open' to release"
             + (", or supply gripper_opening_m in metres for a specific pad gap." if opening_models else ", or supply a normalized 0-1 opening.")
             + " Unlisted arms retain their previous gripper command. "
-            f"max_steps sets the step budget (1-40, default 6). {tracking}{after_arrival} Inspect per-arm opening_reached, opening_status, steps_executed and stop_reason. opening_stalled/opening_unavailable are not target completion or contact evidence. Returns state, feedback, snapshot_id and final RGB images from the first scene camera and participating arms' wrists when available.",
+            f"max_steps sets the step budget (1-40, default 24). Finishes early with stop_reason=opening_reached once every requested opening is within tolerance, or stop_reason=opening_stalled once every remaining gripper stops making opening progress across the stall window; otherwise returns stop_reason=max_steps. {tracking}{after_arrival} Inspect per-arm opening_reached, opening_status, steps_executed and stop_reason. opening_stalled is not guaranteed object attachment and opening_unavailable is not target completion. Returns state, feedback, snapshot_id and final RGB images from the first scene camera and participating arms' wrists when available.",
             schema({"targets": gripper_targets, "max_steps": gripper_budget}, ("targets",))),
     ]
 
@@ -333,7 +335,7 @@ class GripperTools(ToolProvider):
             raise RequestRejected("targets must name distinct supported arms")
         grippers, opening_feedback, closing_arms = self._gripper_targets(targets)
         request = StationaryRequest(arms=arms, grippers=grippers,
-                                    max_steps=6 if max_steps is None else max_steps,
+                                    max_steps=24 if max_steps is None else max_steps,
                                     closing_arms=closing_arms)
         return request, opening_feedback
 

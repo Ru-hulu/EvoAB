@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Make `set_gripper` goal-driven with a step-budget fallback (matching `move`):
+  - Raised default `set_gripper` `max_steps` from `6` to `24` (`1–40`).
+  - `MotionExecutor._stationary` and `_stationary_wholepath` now stop early with
+    `stop_reason="opening_reached"` once all targeted grippers reach their
+    calibrated/normalized opening tolerance, or `stop_reason="opening_stalled"`
+    once all remaining grippers stop making opening progress across the stall
+    window; otherwise they stop with `stop_reason="max_steps"` instead of
+    `requested_step_budget` (which remains for empty-target `move()` holds).
+  - Updated `set_gripper` tool schema/descriptions, `MotionFeedback.stop_reason`
+    documentation, and `docs/guide.md`.
+
 - Replace `nanobot-ai` with a native `openai` SDK tool-calling loop, flatten
   run records/events/logging, and unify the tool presentation surface:
   - Replaced `nanobot-ai` (`evoab/agent/models/` presets/catalog/provider
