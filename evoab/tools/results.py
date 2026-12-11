@@ -46,7 +46,7 @@ class MotionFeedback(ReceiptView):
 
     pose_reached: bool | None = Field(None, description="All participating arm poses reached their original goals within tolerance.")
     targets_reached: bool | None = Field(None, description="All requested pose and opening targets reached. None if a requested opening cannot be measured.")
-    stop_reason: str | None = Field(None, description="Reported stop reason, e.g. pose_reached, planning_rejected, stalled, requested_step_budget or native_end; not task success.")
+    stop_reason: str | None = Field(None, description="Reported stop reason, e.g. pose_reached, opening_reached, opening_stalled, max_steps, planning_rejected, stalled, requested_step_budget or native_end; not task success.")
     stop_evidence: dict | None = Field(None, description="Original stopping diagnostics, including rejecting arm when reported; inspect before deciding recovery.")
     steps_executed: int | None = Field(None, description="Accepted control commands during this call, not the episode total or necessarily native steps.")
     executed_native_steps: int | None = Field(None, description="Environment steps consumed by this call; rejected commands need not consume steps.")

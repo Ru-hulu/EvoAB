@@ -532,15 +532,29 @@ class MotionExecutor:
             opening.update(state.arms[name], advanced=receipt.accepted)
         reason, evidence = self._path_outcome(receipt)
         executed = state.native_steps - start.native_steps
+        settled = {name: _settled(openings[name]) for name in openings}
+        if reason is None:
+            if not grippers:
+                reason = "requested_step_budget"
+            elif openings and len(openings) == len(grippers):
+                if all(settled[name]["opening_reached"] is True for name in grippers):
+                    reason = "opening_reached"
+                elif all(settled[name]["opening_reached"] is True or settled[name]["opening_status"] == "stalled"
+                         for name in grippers):
+                    reason = "opening_stalled"
+                else:
+                    reason = "max_steps"
+            else:
+                reason = "max_steps"
         return {
             "execution": "wholepath_joint_hold",
             "arms": {name: {"target_gripper": value, "actual_gripper": state.arms[name].gripper,
-                            **(_settled(openings[name]) if name in openings else
+                            **(settled[name] if name in settled else
                                {"opening_reached": None, "opening_status": "unavailable"})}
                      for name, value in grippers.items()},
             "hold_reports": receipt.diagnostics.get("hold_reports", {}),
             "requested_max_steps": steps, "requested_duration_s": duration, "steps_executed": int(receipt.accepted),
-            "executed_native_steps": executed, "stop_reason": reason or "requested_step_budget",
+            "executed_native_steps": executed, "stop_reason": reason,
             "stop_evidence": evidence, "no_execution": executed == 0,
         }
 
@@ -562,7 +576,7 @@ class MotionExecutor:
             opening.update(state.arms[name])
         executed = 0
         no_execution = True
-        reason, evidence = "requested_step_budget", None
+        reason, evidence = ("max_steps" if grippers else "requested_step_budget"), None
         for _ in range(steps):
             if state.ended:
                 reason = "native_end"
@@ -593,6 +607,13 @@ class MotionExecutor:
             if unsafe:
                 reason, evidence = "unsafe_motion", {"arms": motion, "unsafe_arms": unsafe}
                 break
+            if grippers and len(openings) == len(grippers):
+                if all(openings[name].reached is True for name in grippers):
+                    reason = "opening_reached"
+                    break
+                if all(openings[name].reached is True or openings[name].stalled is True for name in grippers):
+                    reason = "opening_stalled"
+                    break
         feedback = {
             "arms": {name: {"target_gripper": value,
                             **(openings[name].feedback() if name in openings else

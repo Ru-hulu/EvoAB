@@ -475,15 +475,18 @@ members keep their defaults. Interpolation distance belongs to the embodiment's
 `motion_parameters`, independent of these accuracy requests. Native IK and motion
 constraints remain enforced. `check_move_feasibility` accepts the same protocol.
 
-The execution policies are unchanged: stepped pose moves can finish early on
-arrival; gripper-only actions and holds normally execute the requested budget.
-Whole-path backends execute one bounded command and check arrival afterwards.
-Refusals, cancellation and episode termination can stop an action earlier.
-Full feedback records `requested_max_steps`; compact results omit repeated inputs.
-Read `steps_executed`, `executed_native_steps`, `stop_reason` and per-arm
-`opening_reached`/opening error. A completed budget
-does not guarantee opening arrival or a successful grasp. A `close` command
-remains active afterwards, including when an object prevents full closure.
+The execution policies are goal-driven with a step-budget fallback: stepped pose
+moves finish early on `pose_reached` (or `stalled`/`diverging`), and stepped
+`set_gripper` actions (default `max_steps=24`) finish early on `opening_reached`
+or `opening_stalled` and otherwise return `max_steps`; pure `move()` holds run
+their requested step budget (`requested_step_budget`). Whole-path backends
+execute one bounded command and check arrival afterwards. Refusals, cancellation
+and episode termination can stop an action earlier. Full feedback records
+`requested_max_steps`; compact results omit repeated inputs. Read
+`steps_executed`, `executed_native_steps`, `stop_reason` and per-arm
+`opening_reached`/opening error. A completed budget or `opening_stalled` does not
+guarantee object attachment. A `close` command remains active afterwards,
+including when an object prevents full closure.
 
 For mobile embodiments, capability-gated `base` or `torso` targets retain their
 own schemas and cannot be combined with arm options in the same call.
@@ -620,7 +623,7 @@ Arm pose control and gripper actuation are separate tools: `move` accepts only
 arm pose targets (or no `targets` to hold all arms in place) and always retains
 existing gripper commands, while `set_gripper` changes gripper state while
 holding all arms at their measured poses. For example,
-`set_gripper({"targets":[{"arm":"left","gripper":"open"}],"max_steps":6})` opens
+`set_gripper({"targets":[{"arm":"left","gripper":"open"}],"max_steps":24})` opens
 the left gripper while holding both arms. The controller resolves held poses at
 dispatch on the R1 Lite hardware service. Existing recipes and SDK calls should
 migrate gripper arguments out of `move` into `set_gripper`.
