@@ -16,7 +16,12 @@ from evoab.agent.calls import (
     scrub_content,
 )
 from evoab.agent.client import Completion, OpenAIClient
-from evoab.agent.context.tool_turn import ToolTurnContext, arm_control_frames
+from evoab.agent.context.tool_turn import (
+    ToolTurnContext,
+    arm_control_frames,
+    extract_turn_history_lines,
+    parse_turn_reflection,
+)
 from evoab.agent.contracts import AgentResult
 from evoab.records.artifacts.usage import sum_usages
 from evoab.runtime.correlation import call_context, execution_role
@@ -188,8 +193,10 @@ class NativeAgent:
                     seen = len(messages)
                     has_ephemeral = bool(window) and (not messages or window[-1] is not messages[-1])
                     ephemeral_user = scrub_content(window[-1].get("content")) if has_ephemeral else None
+                    history_lines = extract_turn_history_lines(messages)
                     context_meta = {
                         "static_prefix": len(initial_messages),
+                        "history_entries": len(history_lines),
                         "sent_messages": len(window),
                         "roles": [m.get("role") for m in window],
                     }
@@ -297,6 +304,7 @@ class NativeAgent:
 
                     stop = self.control.stopped
                     end_clock = time.perf_counter()
+                    res_note, intent_note = parse_turn_reflection(completion.content)
                     _append_round(rounds_path, {
                         "iteration": iteration,
                         "started_at": iter_started,
@@ -310,6 +318,7 @@ class NativeAgent:
                         "input": [_scrub_message(m) for m in new_inputs],
                         "ephemeral_user": ephemeral_user,
                         "content": completion.content or None,
+                        "turn_reflection": {"result": res_note, "intent": intent_note},
                         "reasoning": completion.reasoning or None,
                         "finish_reason": completion.finish_reason,
                         "tool_calls": recorded_calls,

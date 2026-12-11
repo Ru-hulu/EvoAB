@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
@@ -528,6 +529,87 @@ def turn_ephemeral_message(
     return {"role": "user", "content": blocks}
 
 
+MAX_REFLECTION_WORDS = 100
+
+_REFLECTION_LABEL_RE = re.compile(
+    r"(?:^|\n)\s*(?:[-*]\s*)?(?:\*\*|__)?\s*(Result|Outcome|Reflection|Intent|Purpose)\s*(?:(?:\*\*|__)\s*[:：]|[:：]\s*(?:\*\*|__)?)\s*",
+    re.IGNORECASE,
+)
+
+
+def _truncate_words(text: str, max_words: int = MAX_REFLECTION_WORDS) -> str:
+    """Collapse whitespace and enforce a hard word limit on one reflection sentence."""
+    words = text.strip().split()
+    if not words:
+        return ""
+    if max_words > 0 and len(words) > max_words:
+        return " ".join(words[:max_words]) + "..."
+    return " ".join(words)
+
+
+def parse_turn_reflection(
+    content: Any,
+    *,
+    max_words: int = MAX_REFLECTION_WORDS,
+) -> tuple[str | None, str | None]:
+    """Extract ``(result_analysis, intent)`` from an assistant message's text content."""
+    if not isinstance(content, str):
+        return None, None
+    cleaned = content.strip()
+    if not cleaned:
+        return None, None
+
+    matches = list(_REFLECTION_LABEL_RE.finditer(cleaned))
+    if not matches:
+        fallback = _truncate_words(cleaned, max_words)
+        return None, (fallback or None)
+
+    result_text: str | None = None
+    intent_text: str | None = None
+    for idx, match in enumerate(matches):
+        label = match.group(1).lower()
+        start = match.end()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(cleaned)
+        body = _truncate_words(cleaned[start:end], max_words)
+        if not body:
+            continue
+        if label in ("result", "outcome", "reflection") and result_text is None:
+            result_text = body
+        elif label in ("intent", "purpose") and intent_text is None:
+            intent_text = body
+    return result_text, intent_text
+
+
+def extract_turn_history_lines(
+    messages: Sequence[Message],
+    *,
+    max_words: int = MAX_REFLECTION_WORDS,
+) -> list[str]:
+    """Build strictly append-only chronological ``T{i} Intent`` / ``T{i} Result`` history lines."""
+    lines: list[str] = []
+    turn = 0
+    for message in messages:
+        if message.get("role") != "assistant" or not message.get("tool_calls"):
+            continue
+        result_text, intent_text = parse_turn_reflection(message.get("content"), max_words=max_words)
+        if turn > 0 and result_text:
+            lines.append(f"T{turn - 1} Result: {result_text}")
+        if intent_text:
+            lines.append(f"T{turn} Intent: {intent_text}")
+        turn += 1
+    return lines
+
+
+def turn_history_message(lines: Sequence[str]) -> Message | None:
+    """Wrap accumulated ``Intent`` / ``Result`` lines in one append-only user message."""
+    if not lines:
+        return None
+    return {
+        "role": "user",
+        "content": "Turn history (intent and outcome analysis):\n" + "\n".join(lines),
+    }
+
+
 def build_turn_messages(
     initial: list[Message],
     messages: list[Message],
@@ -538,7 +620,7 @@ def build_turn_messages(
     pending_image_blocks: Sequence[Mapping[str, Any]] = (),
     observation: tuple[Mapping[str, Any], Sequence[Any]] | None = None,
 ) -> list[Message]:
-    """Keep the immutable initial prefix, only the latest tool-call turn, and one trailing ephemeral user message."""
+    """Keep the static prefix, append-only intent/result history, latest tool-call turn, and trailing ephemeral user."""
     state = latest_robot_state(
         messages,
         arm_control_frames=arm_control_frames,
@@ -552,13 +634,15 @@ def build_turn_messages(
         pending_image_blocks=pending_image_blocks,
         observation=observation,
     )
+    history_msg = turn_history_message(extract_turn_history_lines(messages))
     tail: list[Message] = list(messages[len(initial):])
     for index in range(len(messages) - 1, -1, -1):
         message = messages[index]
         if message.get("role") == "assistant" and message.get("tool_calls"):
             tail = list(messages[index:])
             break
-    window = [*initial, *tail]
+    prefix = [*initial, history_msg] if history_msg is not None else list(initial)
+    window = [*prefix, *tail]
     return [*window, ephemeral] if ephemeral is not None else window
 
 

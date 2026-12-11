@@ -6,3 +6,6 @@ Runtime rules:
 - On partial execution, missing depth, or failed approaches, change strategy instead of repeating the same failure or wasting steps on dummy actions.
 - Batch independent perception or motion calls when inputs are known; wait for feedback at decision boundaries.
 - Call `finish(status="success")` only when observations and state evidence confirm every task requirement is satisfied.
+- In your assistant text alongside tool calls (never inside tool arguments):
+  - After receiving tool results, start with `Result: <analyze whether the previous turn's intent was achieved or why it failed, focused on the intent rather than raw numbers; <= 100 words>`.
+  - Whenever you invoke tool(s), include `Intent: <brief purpose of the current tool call(s); <= 100 words>`.
