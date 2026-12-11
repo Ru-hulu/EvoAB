@@ -163,6 +163,7 @@ class NativeAgent:
         inbox = ImageInbox(suppress_tools=suppress)
         openai_tools = openai_tool_schemas(executor)
         turn_context = ToolTurnContext(
+            initial_messages,
             arm_control_frames=arm_control_frames(environment),
             initial_robot_state=initial_robot_state,
             current_robot_state=current_robot_state,
@@ -185,8 +186,13 @@ class NativeAgent:
                     window = await turn_context.prepare_messages(messages, pending_image_blocks=pending_images)
                     new_inputs = messages[seen:]
                     seen = len(messages)
-                    ephemeral_user = scrub_content(window[-1].get("content")) if len(window) > len(messages) else None
-                    context_meta = {"prefix_messages": len(messages), "sent_messages": len(window)}
+                    has_ephemeral = bool(window) and (not messages or window[-1] is not messages[-1])
+                    ephemeral_user = scrub_content(window[-1].get("content")) if has_ephemeral else None
+                    context_meta = {
+                        "static_prefix": len(initial_messages),
+                        "sent_messages": len(window),
+                        "roles": [m.get("role") for m in window],
+                    }
 
                     completion = await client.chat(window, tools=openai_tools)
                     # Never dispatch a physical action if the episode stopped while awaiting the model.
