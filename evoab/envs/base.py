@@ -69,7 +69,6 @@ class IntegrationContext:
     args: Any
     session_dir: Path
     artifacts: ArtifactStore
-    tracer: Any
     # Provider factories for this session, including any method-specific action interface.
     tool_modules: tuple[ToolModule, ...]
     control: EpisodeControl = field(default_factory=EpisodeControl)

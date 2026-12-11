@@ -10,8 +10,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from evoab.records.telemetry import NullTracer
-
 
 class PersistenceQueueFull(RuntimeError):
     """Optional data exceeded capacity; report the loss instead of writing synchronously."""
@@ -35,12 +33,10 @@ class AsyncPersistence:
         name: str = "persistence",
         max_pending: int = 128,
         max_pending_bytes: int = 1 << 30,
-        tracer=None,
     ) -> None:
         self._name = name
         self._max_pending = max(1, int(max_pending))
         self._max_pending_bytes = max(1, int(max_pending_bytes))
-        self._tracer = tracer or NullTracer()
         self._queue: queue.Queue[_WriteRequest | None] = queue.Queue()
         self._lock = threading.Lock()
         self._pending = 0
@@ -122,13 +118,10 @@ class AsyncPersistence:
                 self._queue.task_done()
 
     def _write(self, request: _WriteRequest) -> None:
-        started_ns = time.monotonic_ns()
-        status = "ok"
         error: str | None = None
         try:
             request.write()
         except Exception as exc:  # noqa: BLE001 - record every persistence failure.
-            status = "error"
             error = f"{type(exc).__name__}: {exc}"
         finally:
             with self._lock:
@@ -142,15 +135,3 @@ class AsyncPersistence:
                         "name": request.name,
                         "error": error,
                     })
-            if self._tracer.enabled:
-                self._tracer.record_duration(
-                    "persistence.write",
-                    time.monotonic_ns() - started_ns,
-                    attributes={
-                        "request_id": request.request_id,
-                        "name": request.name,
-                        "queue_wait_ms": (started_ns - request.queued_ns) / 1e6,
-                        "estimated_bytes": request.estimated_bytes,
-                    },
-                    status=status,
-                )

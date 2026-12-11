@@ -9,7 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
-from evoab.records.events import EventBus, ToolQueueSnapshot
+from evoab.records.events import EventLog, ToolQueueSnapshot
 from evoab.tools.toolkit import ToolOutput
 
 
@@ -179,7 +179,7 @@ def create_executor(mode: str, toolkit, policies=None, **options) -> ToolExecuto
     executor = ReplanningToolExecutor if mode == "replanning" else ParallelToolExecutor
     return executor(toolkit, policies, **options)
 
-def connect_execution_events(executor: ToolExecutor, bus: EventBus) -> None:
+def connect_execution_events(executor: ToolExecutor, bus: EventLog) -> None:
     """Publish actual runtime queue state to the shared event stream."""
     executor.bind_event_bus(bus)
     executor.add_queue_listener(

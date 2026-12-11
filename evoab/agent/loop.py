@@ -1,139 +1,326 @@
-"""EvoAB's built-in tool-calling agent.
-
-``--model`` names a model preset from :mod:`evoab.agent.models.catalog`, which owns
-provider connections, request APIs, retries and usage accounting.
-"""
+"""EvoAB's native OpenAI-compatible tool-calling agent loop."""
 
 from __future__ import annotations
 
+import asyncio
+import json
 import time
 from pathlib import Path
 from typing import Any
 
-from evoab.agent.contracts import AgentLaunch, AgentResult
-from evoab.agent.models.probe import probe_native_preset
-from evoab.runtime.correlation import execution_role
-from evoab.runtime.episode import EpisodeControl, EpisodeStopped
-from evoab.records.artifacts.usage import (
-    llm_call_scope,
-    sum_usages,
+from evoab.agent.calls import (
+    ImageInbox,
+    build_image_content_blocks,
+    encode_model_image,
+    openai_tool_schemas,
+    scrub_content,
 )
+from evoab.agent.client import Completion, OpenAIClient
+from evoab.agent.context.tool_turn import ToolTurnContext, arm_control_frames
+from evoab.agent.contracts import AgentResult
+from evoab.records.artifacts.usage import sum_usages
+from evoab.runtime.correlation import call_context, execution_role
+from evoab.runtime.episode import EpisodeControl, EpisodeStopped
+
+_MAX_TOOL_RESULT_CHARS = 16_000
+
+
+def _truncate_result(text: str, limit: int = _MAX_TOOL_RESULT_CHARS) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"\n... (truncated {len(text) - limit} chars)"
+
+
+def _assistant_tool_message(completion: Completion) -> dict[str, Any]:
+    message: dict[str, Any] = {
+        "role": "assistant",
+        "content": completion.content or None,
+        "tool_calls": [
+            {
+                "id": tc.id,
+                "type": "function",
+                "function": {"name": tc.name, "arguments": tc.raw_arguments},
+            }
+            for tc in completion.tool_calls
+        ],
+    }
+    return message
+
+
+def _append_round(path: Path, record: dict[str, Any]) -> None:
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
 
 
 class NativeAgent:
-    workbench_launch = AgentLaunch(
-        label="EvoAB Built-in Agent",
-        description="EvoAB built-in tool-calling runtime and model presets.",
-        probe_preset=probe_native_preset,
-    )
+    """Single-loop robotic tool-calling agent backed directly by the OpenAI SDK."""
 
     @classmethod
     def validate_config(cls, args, explicit: set[str]) -> None:
-        from evoab.agent.models import catalog
-        names = {p["name"] for p in catalog.presets()}
-        if args.model not in names:
-            raise ValueError(f"--model must name a model preset (evoab models); configured: {', '.join(sorted(names)) or 'none'}")
+        del explicit
+        if not getattr(args, "model", None):
+            raise ValueError("--model (or EVOAB_MODEL / OPENAI_MODEL) is required")
 
     @classmethod
     def config_options(cls, args) -> dict[str, Any]:
-        return {"reasoning_effort": args.reasoning_effort}
+        return {
+            "base_url": getattr(args, "base_url", None),
+            "api_key": getattr(args, "api_key", None),
+            "reasoning_effort": getattr(args, "reasoning_effort", None),
+            "temperature": getattr(args, "temperature", None),
+            "max_tokens": getattr(args, "max_tokens", None),
+        }
 
-    def __init__(self, *, model: str, control: EpisodeControl | None = None, reasoning_effort: str | None = None,
-                 role: str = "main", accounting_dir: Path | None = None):
-        self.preset = model
+    def __init__(
+        self,
+        *,
+        model: str,
+        base_url: str | None = None,
+        api_key: str | None = None,
+        control: EpisodeControl | None = None,
+        reasoning_effort: str | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        role: str = "main",
+    ) -> None:
+        self.model = model
+        self.base_url = base_url
+        self.api_key = api_key
         self.control = control if control is not None else EpisodeControl()
         self.reasoning_effort = reasoning_effort
+        self.temperature = temperature
+        self.max_tokens = max_tokens
         self.role = role
-        self.accounting_dir = accounting_dir
 
     def close(self) -> None:
         return None
 
-    def run(self, *, prompt, task: str, toolkit, executor, max_turns: int = 50, event_bus=None,
-            session_dir: Path | None = None, role: str | None = None, environment=None,
-            initial_robot_state: dict[str, Any] | None = None,
-            current_robot_state: dict[str, Any] | None = None,
-            observation_provider=None) -> AgentResult:
-        """Tool calling with only EvoAB's robot tools registered."""
+    def _create_client(self) -> OpenAIClient:
+        return OpenAIClient(
+            self.model,
+            base_url=self.base_url,
+            api_key=self.api_key,
+            reasoning_effort=self.reasoning_effort,
+            temperature=self.temperature,
+            max_tokens=self.max_tokens,
+            control=self.control,
+        )
 
-        from nanobot.agent.runner import AgentRunner, AgentRunResult, AgentRunSpec
-        from nanobot.agent.tools.registry import ToolRegistry
-        from nanobot.llm_usage.context import llm_usage_source
-        from nanobot.utils.llm_runtime import LLMRuntime
-
-        from evoab.agent.calls import ImageInbox, RecordingHook, encode_model_image, robot_tools
-        from evoab.agent.context.tool_turn import ToolTurnContext, arm_control_frames, no_history_summary
-        from evoab.agent.models.catalog import ModelClient
-
+    def run(
+        self,
+        *,
+        prompt,
+        task: str,
+        toolkit,
+        executor,
+        max_turns: int = 50,
+        event_bus=None,
+        session_dir: Path | None = None,
+        role: str | None = None,
+        environment=None,
+        initial_robot_state: dict[str, Any] | None = None,
+        current_robot_state: dict[str, Any] | None = None,
+        observation_provider=None,
+    ) -> AgentResult:
+        """Run the native OpenAI tool-calling loop over EvoAB's registered robot tools."""
+        del task, toolkit, event_bus
         resolved_role = role or self.role
-        call_dir = self.accounting_dir or session_dir
-        role_run = Path(session_dir).name if self.accounting_dir is not None else None
         started = time.time()
-        client = ModelClient(self.preset, reasoning_effort=self.reasoning_effort, control=self.control)
-        registry = ToolRegistry()
+        root = Path(session_dir or ".") / "agent"
+        root.mkdir(parents=True, exist_ok=True)
+        rounds_path = root / "rounds.jsonl"
+
+        user_blocks: list[dict[str, Any]] = [{"type": "text", "text": prompt.user}]
+        for image in prompt.images:
+            data, mime = encode_model_image(image.data, image.mime_type)
+            user_blocks += build_image_content_blocks(
+                data, mime, image.name or "image", image.caption or image.name or "image",
+            )
+        initial_messages: list[dict[str, Any]] = (
+            [{"role": "system", "content": prompt.system}] if prompt.system else []
+        ) + [{"role": "user", "content": user_blocks}]
+        messages = list(initial_messages)
+
         suppress = frozenset({"move", "set_gripper", "capture_scene"}) if observation_provider is not None else frozenset()
         inbox = ImageInbox(suppress_tools=suppress)
-        root = Path(session_dir or ".") / "agent"
-        hook = RecordingHook(root, role=resolved_role, role_run=role_run, control=self.control)
-        for tool in robot_tools(executor, inbox, hook=hook):
-            registry.register(tool)
-        runtime = LLMRuntime.capture(client._provider, client.model, context_window_tokens=client.context_window_tokens,
-                                     model_preset=self.preset).with_generation_overrides(
-            reasoning_effort=client.reasoning_effort, max_tokens=client.max_tokens)
-        user = [{"type": "text", "text": prompt.user}]
-        for image in prompt.images:
-            from nanobot.utils.helpers import build_image_content_blocks
-            data, mime = encode_model_image(image.data, image.mime_type)
-            user += build_image_content_blocks(data, mime, image.name or "image", image.caption or image.name or "image")
-        messages = ([{"role": "system", "content": prompt.system}] if prompt.system else []) + [{"role": "user", "content": user}]
-        runner = AgentRunner()
-        runner.context_governor = ToolTurnContext(
-            messages,
+        openai_tools = openai_tool_schemas(executor)
+        turn_context = ToolTurnContext(
+            initial_messages,
             arm_control_frames=arm_control_frames(environment),
             initial_robot_state=initial_robot_state,
             current_robot_state=current_robot_state,
             observation_provider=observation_provider,
         )
-        session_key = f"evoab:{root.parent.name}"
-        spec = AgentRunSpec(
-            initial_messages=messages, tools=registry, runtime=runtime,
-            max_iterations=max_turns or 1000, max_tool_result_chars=16_000, hook=hook,
-            finalize_on_max_iterations=False, error_message=None, llm_usage_source="api", session_key=session_key,
-            injection_callback=inbox.drain, consolidate_history=no_history_summary)
+        limit = max_turns or 1000
+        round_usages: list[dict[str, int]] = []
+        tools_used: list[str] = []
+        client = self._create_client()
 
-        async def go():
-            with (execution_role(resolved_role, role_run or ""), llm_usage_source("api"),
-                  llm_call_scope(call_dir, role_run=role_run, role=resolved_role, phase="agent", preset=self.preset,
-                                 observe_attempt=hook.observe_model_attempt)):
-                return await runner.run(spec)
+        async def _execute_loop() -> tuple[bool, str, str | None, str | None, str | None]:
+            seen = 0
+            with execution_role(resolved_role, ""):
+                for iteration in range(1, limit + 1):
+                    self.control.check()
+                    iter_started = time.time()
+                    iter_clock = time.perf_counter()
 
-        observer = hook.observe_event
-        if event_bus is not None:
-            event_bus.subscribe(observer)
+                    drained = inbox.drain()
+                    if drained:
+                        messages.extend(drained)
+
+                    window = await turn_context.prepare_messages(messages)
+                    new_inputs = messages[seen:]
+                    seen = len(messages)
+
+                    completion = await client.chat(window, tools=openai_tools)
+                    # Never dispatch a physical action if the episode stopped while awaiting the model.
+                    self.control.check()
+
+                    if completion.usage:
+                        round_usages.append(completion.usage)
+                    elif not completion.error:
+                        round_usages.append({"requests": 1})
+
+                    if completion.error:
+                        _append_round(rounds_path, {
+                            "iteration": iteration,
+                            "started_at": iter_started,
+                            "finished_at": time.time(),
+                            "timing": {
+                                "round_s": round(max(0.0, time.perf_counter() - iter_clock), 4),
+                                "llm_s": completion.latency_s,
+                                "tool_s": 0.0,
+                            },
+                            "input": [{"role": m.get("role"), "name": m.get("name"), "content": scrub_content(m.get("content"))} for m in new_inputs],
+                            "content": completion.content or None,
+                            "reasoning": completion.reasoning or None,
+                            "finish_reason": completion.finish_reason,
+                            "tool_calls": [],
+                            "stop_reason": "error",
+                            "error": completion.error,
+                            "usage": completion.usage,
+                        })
+                        return False, "", completion.error, completion.error, "error"
+
+                    if not completion.tool_calls:
+                        _append_round(rounds_path, {
+                            "iteration": iteration,
+                            "started_at": iter_started,
+                            "finished_at": time.time(),
+                            "timing": {
+                                "round_s": round(max(0.0, time.perf_counter() - iter_clock), 4),
+                                "llm_s": completion.latency_s,
+                                "tool_s": 0.0,
+                            },
+                            "input": [{"role": m.get("role"), "name": m.get("name"), "content": scrub_content(m.get("content"))} for m in new_inputs],
+                            "content": completion.content or None,
+                            "reasoning": completion.reasoning or None,
+                            "finish_reason": completion.finish_reason,
+                            "tool_calls": [],
+                            "stop_reason": "completed",
+                            "error": None,
+                            "usage": completion.usage,
+                        })
+                        return True, completion.content, None, None, None
+
+                    messages.append(_assistant_tool_message(completion))
+                    tools_clock = time.perf_counter()
+                    recorded_calls: list[dict[str, Any]] = []
+
+                    for tc in completion.tool_calls:
+                        if self.control.stopped:
+                            break
+                        call_started = time.time()
+                        call_clock = time.perf_counter()
+                        if tc.parse_error:
+                            text = json.dumps({"call_ok": False, "error": tc.parse_error, "no_execution": True},
+                                              ensure_ascii=False)
+                            call_ok = False
+                        else:
+                            def _run_tool(name=tc.name, arguments=tc.arguments, call_id=tc.id):
+                                with call_context(call_id):
+                                    return executor.call(name, arguments)
+
+                            exec_result = await asyncio.to_thread(_run_tool)
+                            output = exec_result.output
+                            if output is None:
+                                text = json.dumps(exec_result.to_dict(), ensure_ascii=False)
+                                call_ok = True
+                            else:
+                                text = output.model_json()
+                                if output.images:
+                                    text += "\n" + inbox.add(tc.name, output.images)
+                                call_ok = output.success and not output.error
+                        if call_ok:
+                            tools_used.append(tc.name)
+                        messages.append({
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "name": tc.name,
+                            "content": _truncate_result(text),
+                        })
+                        recorded_calls.append({
+                            "id": tc.id,
+                            "name": tc.name,
+                            "arguments": tc.arguments,
+                            "started_at": call_started,
+                            "finished_at": time.time(),
+                            "duration_s": round(max(0.0, time.perf_counter() - call_clock), 4),
+                            "status": "ok" if call_ok else "error",
+                        })
+
+                    stop = self.control.stopped
+                    end_clock = time.perf_counter()
+                    _append_round(rounds_path, {
+                        "iteration": iteration,
+                        "started_at": iter_started,
+                        "finished_at": time.time(),
+                        "timing": {
+                            "round_s": round(max(0.0, end_clock - iter_clock), 4),
+                            "llm_s": completion.latency_s,
+                            "tool_s": round(max(0.0, end_clock - tools_clock), 4),
+                        },
+                        "input": [{"role": m.get("role"), "name": m.get("name"), "content": scrub_content(m.get("content"))} for m in new_inputs],
+                        "content": completion.content or None,
+                        "reasoning": completion.reasoning or None,
+                        "finish_reason": completion.finish_reason,
+                        "tool_calls": recorded_calls,
+                        "stop_reason": stop.reason if stop else None,
+                        "error": None,
+                        "usage": completion.usage,
+                    })
+                    if stop is not None:
+                        return stop.reason not in {"timeout", "cancelled"}, stop.message, None, None, stop.reason
+
+                return True, "", None, None, "max_turns"
+
+        loop = asyncio.new_event_loop()
         try:
-            outcome = client._loop.run_until_complete(go())
+            success, message, error, provider_error, stop_reason = loop.run_until_complete(_execute_loop())
         except EpisodeStopped as stopped:
-            outcome = AgentRunResult(final_content=stopped.stop.message, messages=[], stop_reason=stopped.stop.reason,
-                                     tools_used=hook.tools_used, round_usages=hook.round_usages)
+            success = stopped.stop.reason not in {"timeout", "cancelled"}
+            message = stopped.stop.message
+            error = None
+            provider_error = None
+            stop_reason = stopped.stop.reason
         finally:
-            if event_bus is not None:
-                event_bus.unsubscribe(observer)
-            client.close()
-        round_usages = getattr(outcome, "round_usages", None) or ()
-        usage = sum_usages(round_usages, requests_per_item=1)
+            try:
+                loop.run_until_complete(client.aclose())
+            finally:
+                loop.run_until_complete(loop.shutdown_asyncgens())
+                loop.close()
+
+        usage = sum_usages(round_usages)
         return AgentResult(
-            success=outcome.error is None and outcome.stop_reason not in {"timeout", "cancelled"},
-            message=outcome.final_content or "", error=outcome.error,
-            stop_reason=None if outcome.stop_reason == "completed" else outcome.stop_reason,
-            turns_used=len(outcome.round_usages), tool_calls=len(outcome.tools_used),
-            steps_used=len(outcome.round_usages) + len(outcome.tools_used), elapsed_s=time.time() - started,
-            trace_format="native", usage=usage)
-
-
-def agent_launch(name: str) -> AgentLaunch | None:
-    """Launch metadata for the built-in agent; there is no other agent."""
-    return NativeAgent.workbench_launch if name == "native" else None
-
-
-def list_agent_launches() -> dict[str, AgentLaunch]:
-    return {"native": NativeAgent.workbench_launch}
+            success=success,
+            message=message,
+            error=error,
+            provider_error=provider_error,
+            stop_reason=stop_reason,
+            turns_used=len(round_usages),
+            tool_calls=len(tools_used),
+            steps_used=len(round_usages) + len(tools_used),
+            elapsed_s=time.time() - started,
+            trace_format="native",
+            usage=usage,
+        )

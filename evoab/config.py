@@ -15,7 +15,6 @@ from evoab.agent.context.prompt import get_prompt_builder
 
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 REASONING_EFFORTS: tuple[str, ...] = get_args(ReasoningEffort)
-ToolStyle = Literal["full", "compact"]
 ResourceScheduling = Literal["per-resource", "global-serial"]
 ExecutionMode = Literal["parallel", "replanning"]
 
@@ -67,11 +66,9 @@ def resolve_settings(args, integration_spec, *, explicit=(), agent_enabled=True)
         from evoab.envs import apply_target
         apply_target(args)  # --benchmark/--task -> integration, suite or manifest, native task
     from evoab.agent.loop import NativeAgent
-    # One debug switch: verbose logs and raw model requests; the agent's inputs and tools are unchanged.
+
     args.debug = bool(getattr(args, "debug", False))
     args.log_level = "DEBUG" if args.debug else "INFO"
-    if args.debug:
-        args.telemetry = "debug"
     from evoab.records import default_runs_root
     args.output_dir = str(Path(args.output_dir or default_runs_root()).expanduser())
 
@@ -80,9 +77,6 @@ def resolve_settings(args, integration_spec, *, explicit=(), agent_enabled=True)
     args.max_turns = int(getattr(args, "max_turns", 0) or 0)
     if args.max_turns < 0:
         raise ValueError("--max-turns must be nonnegative")
-    args.tool_style = getattr(args, "tool_style", None) or "full"
-    if args.tool_style not in {"full", "compact"}:
-        raise ValueError(f"--tool-style must be 'full' or 'compact', got {args.tool_style!r}")
     args.tool_return_mode = "immediate"
     args.resource_scheduling = getattr(args, "resource_scheduling", None) or "per-resource"
     if args.resource_scheduling not in {"per-resource", "global-serial"}:
@@ -93,19 +87,19 @@ def resolve_settings(args, integration_spec, *, explicit=(), agent_enabled=True)
     args.depth = getattr(args, "depth", None)
     args.prompt_append = (getattr(args, "prompt_append", None) or "").strip()
     args.initial_observation = bool(getattr(args, "initial_observation", False))
-    raw_tools_file = getattr(args, "tools_file", None)
-    if raw_tools_file:
-        from evoab.tools.user import load_tools, resolve_file
-        resolved_tools = resolve_file(str(raw_tools_file), None)
-        load_tools(resolved_tools)
-        args.tools_file = str(resolved_tools)
-    else:
-        args.tools_file = None
+    args.temperature = getattr(args, "temperature", None)
+    args.max_tokens = getattr(args, "max_tokens", None)
 
     if not agent_enabled:
         args.model = None
-    elif not getattr(args, "model", None):
-        raise ValueError("--model is required")
+        args.base_url = None
+        args.api_key = None
+    else:
+        args.model = getattr(args, "model", None) or runtime_env("MODEL") or os.environ.get("OPENAI_MODEL")
+        args.base_url = getattr(args, "base_url", None) or runtime_env("BASE_URL") or os.environ.get("OPENAI_BASE_URL")
+        args.api_key = getattr(args, "api_key", None) or runtime_env("API_KEY") or os.environ.get("OPENAI_API_KEY")
+        if not args.model:
+            raise ValueError("--model (or EVOAB_MODEL / OPENAI_MODEL) is required")
     if getattr(args, "robot", None) and not args.env_url:
         raise ValueError("Robot runs require an explicit --env-url")
     if getattr(args, "episode_instance_id", None) and not getattr(args, "robot", None):
@@ -127,7 +121,7 @@ def resolve_settings(args, integration_spec, *, explicit=(), agent_enabled=True)
         timeout = getattr(args, "verifier_timeout_s", 30)
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("--verifier-timeout-s must be positive and finite")
-    for name in ("env_url", "sam3_url", "verifier_url"):
+    for name in ("env_url", "sam3_url", "verifier_url", "base_url"):
         value = getattr(args, name, None)
         if value:
             try:
@@ -137,7 +131,7 @@ def resolve_settings(args, integration_spec, *, explicit=(), agent_enabled=True)
                     and url.hostname
                     and (url.port is None or url.port > 0)
                 )
-                if name == "verifier_url":
+                if name in {"verifier_url", "base_url"}:
                     valid = valid and url.scheme in {"http", "https"} and not (url.query or url.fragment)
             except ValueError:
                 valid = False
@@ -157,7 +151,6 @@ def resolve_settings(args, integration_spec, *, explicit=(), agent_enabled=True)
         from evoab.envs.docker.config import validate_deployment
         validate_deployment(args)
     if agent_enabled:
-        # The built-in agent: --model names a model preset (evoab models).
         NativeAgent.validate_config(args, explicit)
     get_prompt_builder(args.integration)
     integration_spec.validate_cli(args)
@@ -167,7 +160,7 @@ def resolve_settings(args, integration_spec, *, explicit=(), agent_enabled=True)
 def public_config(args) -> dict:
     from urllib.parse import urlsplit, urlunsplit
 
-    hidden = {"print_config", "validate_config"}
+    hidden = {"print_config", "validate_config", "api_key"}
     result = {
         k: str(v) if isinstance(v, Path) else v
         for k, v in vars(args).items()
@@ -184,11 +177,15 @@ def public_config(args) -> dict:
 
 
 class AgentConfig(BaseModel):
-    """The built-in agent: a model preset and its reasoning effort."""
+    """The built-in OpenAI-compatible agent configuration."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
     model: str | None = Field(default=None, min_length=1)
+    base_url: str | None = None
+    api_key: str | None = Field(default=None, repr=False)
     reasoning_effort: ReasoningEffort | None = None
+    temperature: float | None = None
+    max_tokens: int | None = Field(default=None, gt=0)
 
 
 class SessionConfig(BaseModel):
@@ -212,13 +209,10 @@ class SessionConfig(BaseModel):
     episode_timeout_s: int = Field(default=10800, ge=0)
     max_turns: int = Field(default=0, ge=0)
     depth: bool | None = None
-    tool_style: ToolStyle = "full"
     prompt_append: str = ""
-    tools_file: Path | None = None
     initial_observation: bool = False
     resource_scheduling: ResourceScheduling = "per-resource"
     execution_mode: ExecutionMode | None = None
-    telemetry: Literal["off", "standard"] = "standard"
     debug: bool = False
 
     def resolve(self):
@@ -232,12 +226,12 @@ class SessionConfig(BaseModel):
         options = spec.config_model.model_validate(self.benchmark_options)
         values = self.model_dump(exclude={"agent", "benchmark_options"})
         values.update({name: getattr(options, name) for name in type(options).model_fields})
-        # Tool-only sessions retain model transport defaults for shared tool composition,
-        # but do not load, validate or instantiate an agent backend.
+        # Tool-only sessions retain transport defaults for shared tool composition,
+        # without loading, validating or instantiating an agent client.
         agent = self.agent
-        values.update(agent.model_dump(exclude={"api_key"}) if agent else {
+        values.update(agent.model_dump() if agent else {
             name: field.get_default() for name, field in AgentConfig.model_fields.items()
-            if name not in {"model", "api_key"}
+            if name != "model"
         })
         values.update(command="run", deploy=None)
         namespace = SimpleNamespace(**values)
@@ -245,6 +239,4 @@ class SessionConfig(BaseModel):
         explicit = {"--" + name.replace("_", "-") for name in self.model_fields_set}
         if agent:
             explicit.update("--" + name.replace("_", "-") for name in agent.model_fields_set)
-        resolved = resolve_settings(namespace, spec, explicit=explicit,
-                                    agent_enabled=agent is not None)
-        return resolved
+        return resolve_settings(namespace, spec, explicit=explicit, agent_enabled=agent is not None)

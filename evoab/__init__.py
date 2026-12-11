@@ -29,7 +29,6 @@ _EXPORTS = {
     "ToolClient": ("tools.client", "ToolClient"),
     "ToolJob": ("tools.client", "ToolJob"),
     "ToolOutput": ("tools.toolkit", "ToolOutput"),
-    "tool": ("tools.user", "tool"),
     "RunResult": ("records.artifacts.records", "RunResult"),
     "RunRecord": ("records.artifacts.records", "RunRecord"),
     "ImageConfig": ("envs.docker.config", "ImageConfig"),

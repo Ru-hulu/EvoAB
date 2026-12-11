@@ -8,7 +8,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Literal
 
-from evoab.records.telemetry.logging import get_logger
+from evoab.records.logging import get_logger
 
 if TYPE_CHECKING:
     from evoab.runtime.episode import Stop
@@ -25,7 +25,6 @@ class ToolDef:
     handler: Callable[..., Any]
     readonly: bool = False
     provider_id: str = "unknown"
-    model_view: Callable[[dict[str, Any]], dict[str, Any]] | None = None
 
 
 @dataclass(frozen=True)
@@ -71,7 +70,6 @@ class ToolOutput:
     obs: dict[str, Any] | None = None
     extra: dict[str, Any] = field(default_factory=dict)
     images: list[ImageAttachment] = field(default_factory=list)
-    model_view: Callable[[dict[str, Any]], dict[str, Any]] | None = field(default=None, repr=False)
     # Read by the executor only; to_dict() never serializes it.
     action: ActionOutcome | None = None
 
@@ -84,13 +82,10 @@ class ToolOutput:
         if self.obs is not None:
             d["obs"] = self.obs
         d.update(self.extra)
-        return self.model_view(d) if for_model and self.model_view is not None else d
+        return d
 
     def model_json(self) -> str:
-        """Compact opted-in views without changing raw records or other profiles."""
-        separators = (",", ":") if self.model_view is not None else None
-        return json.dumps(self.to_dict(for_model=True), ensure_ascii=False, default=str,
-                          separators=separators)
+        return json.dumps(self.to_dict(for_model=True), ensure_ascii=False, default=str)
 
 
 class ToolProvider:
@@ -136,7 +131,7 @@ class Toolkit:
         return None if result is None else bool(result)
 
     def set_event_bus(self, bus: Any) -> None:
-        """Inject the EventBus used by execute_tool() to emit ToolResult."""
+        """Inject the EventLog used by execute_tool() to emit ToolResult."""
         self._event_bus = bus
 
     def get_tool_schemas(self) -> list[dict[str, Any]]:
@@ -183,8 +178,6 @@ class Toolkit:
 
         if result_transform is not None:
             result = result_transform(result)
-        # After the transform, so a replacement result keeps the tool's model view.
-        result.model_view = tool_def.model_view
         self.record_result(name, input_dict, result, tool_execution_seq=tool_execution_seq)
         return result
 

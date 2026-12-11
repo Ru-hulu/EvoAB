@@ -12,6 +12,7 @@ from evoab import __version__
 from evoab.config import (
     REASONING_EFFORTS,
     _nonnegative,
+    _positive,
     public_config,
     resolve_config,
 )
@@ -20,7 +21,6 @@ from evoab.records import default_runs_root
 
 
 WORKBENCH_COMMANDS = {
-    "models": "Model providers and presets",
     "benchmarks": "List benchmarks and their tasks",
 }
 
@@ -100,19 +100,18 @@ def build_parser(integration_spec=None) -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     agent = common.add_argument_group("Agent")
     add_target_arguments(agent, required=True)
-    agent.add_argument("--model", help="Model preset (evoab models)")
+    agent.add_argument("--model", help="Model ID for the OpenAI-compatible API (default: $EVOAB_MODEL or $OPENAI_MODEL)")
+    agent.add_argument("--base-url", help="OpenAI-compatible API base URL (default: $EVOAB_BASE_URL or $OPENAI_BASE_URL)")
     agent.add_argument("--reasoning-effort", choices=REASONING_EFFORTS,
-                       default=None, help="Reasoning effort of the model (default: the preset's)")
+                       default=None, help="Reasoning effort passed to the model")
+    agent.add_argument("--temperature", type=float, default=None, help="Sampling temperature")
+    agent.add_argument("--max-tokens", type=_positive, default=None, help="Maximum completion tokens per turn")
     agent.add_argument("--max-turns", type=_nonnegative, default=0,
                        help="Maximum agent turns (0 = until episode ends)")
     agent.add_argument("--depth", action=argparse.BooleanOptionalAction, default=None,
                        help="Require or disable depth input (default: environment default)")
-    agent.add_argument("--tool-style", choices=("full", "compact"), default="full",
-                       help="Tool result presentation style (default: full)")
     agent.add_argument("--prompt-append", default="",
                        help="Extra instructions appended to the system prompt")
-    agent.add_argument("--tools-file", metavar="PATH",
-                       help="Python file containing additional @tool functions")
     agent.add_argument("--initial-observation", action="store_true",
                        help="Attach a calibrated initial RGB observation in the first user message")
     agent.add_argument("--resource-scheduling", choices=("per-resource", "global-serial"),
@@ -127,11 +126,8 @@ def build_parser(integration_spec=None) -> argparse.ArgumentParser:
     output = common.add_argument_group("Output and diagnostics")
     output.add_argument("--output-dir", help="Where the run directory is created (default: $EVOAB_RUNS_ROOT or ~/evoab-runs)")
     output.add_argument(
-        "--telemetry", choices=("off", "standard"), default="standard",
-        help="Record traces and diagnostics in the run directory (default: standard)")
-    output.add_argument(
         "--debug", action="store_true",
-        help="Debug logging and raw model requests in the run record; never changes what the agent sees or does")
+        help="Verbose debug logging; never changes what the agent sees or does")
     output.add_argument(
         "--print-config",
         action="store_true",
@@ -149,7 +145,7 @@ def build_parser(integration_spec=None) -> argparse.ArgumentParser:
         "run", parents=[common], allow_abbrev=False, help="Run an agent on one robot task"
     )
     run.add_argument("--verifier-url", help="Submit the completed run to this verification service")
-    run.add_argument("--verifier-model", help="Verify the completed run in-process with this EvoAB model preset")
+    run.add_argument("--verifier-model", help="Verify the completed run in-process with this OpenAI-compatible model ID")
     run.add_argument("--verifier-timeout-s", type=float, default=30, help="Verification acknowledgement timeout")
     run.add_argument("--instruction", help="Override the environment's task instruction")
     run.add_argument("--episode-timeout-s", type=_nonnegative, default=10800,
@@ -284,7 +280,7 @@ def main(argv=None, *, _supervised=False) -> None:
                 child.wait()
             raise SystemExit(124)
         raise SystemExit(raise_code)
-    from evoab.records.telemetry.logging import configure_logging
+    from evoab.records.logging import configure_logging
 
     configure_logging(args.log_level)
     from evoab.session import run

@@ -16,8 +16,8 @@ environment protocol:
   `now_pose`) and accumulated `located_objects`.
 - **Actions & skills as tools:** Arm motion (`move`), stationary gripper
   actuation (`set_gripper`), perception (`locate`, supporting single-call
-  multi-target pixel back-projection and optional SAM3 segmentation), episode
-  completion (`finish`), and user-supplied `@tool` functions (`--tools-file`).
+  multi-target pixel back-projection and optional SAM3 segmentation), and
+  episode completion (`finish`).
 - **Unified simulation evaluation interfaces:** Benchmarks (`libero`,
   `libero_pro`, `calvin`, `custom`) and robot backends (`embody/`) speak one
   HTTP v4 episode protocol (`envs/protocol/`) with immutable snapshots,
@@ -32,19 +32,19 @@ body.
 ```
 evoab/
 ├── cli.py config.py session.py __init__.py   entry: CLI, settings, one run, SDK exports
-├── agent/       System 2: the built-in tool-calling agent
+├── agent/       System 2: the built-in native OpenAI tool-calling agent
 │   ├── loop.py      the model loop over robot tools
-│   ├── context/     prompt assembly and per-turn state/observation context
-│   └── models/      model presets and their client
-├── tools/       System 1: model-visible tools (gripper, scene, episode, @tool)
+│   ├── client.py    thin OpenAI-compatible SDK client
+│   └── context/     prompt assembly and per-turn state/observation context
+├── tools/       System 1: model-visible tools (gripper, scene, episode)
 ├── runtime/     scheduling, resource exclusion and episode stop control
 ├── envs/        Simulation benchmarks and shared episode integration
 │   ├── protocol/    the environment HTTP v4 protocol (snapshots, receipts)
 │   └── docker/      benchmark images (pull) and containers (start)
 ├── embody/      robot targets, uniform System 0 runtime (`runtime/`), sim/hardware drivers and kinematics
 ├── servers/     optional user-run services: perception (SAM3), session verifier
-├── records/     artifacts, telemetry and events of a run (`trajectory.jsonl`)
-├── apps/        workbench CLI (`models`, `images`, `benchmarks`, `robots`)
+├── records/     artifacts, logging and direct JSONL events (`trajectory.jsonl`)
+├── apps/        workbench CLI (`images`, `benchmarks`, `robots`)
 └── resources/   prompts the robot agent reads at run time
 ```
 
@@ -54,14 +54,14 @@ finalizes. `resources/` holds the prompts the robot agent reads at run time.
 
 ## One run
 
-1. Configuration validates CLI flags / `SessionConfig` (`--max-turns`,
-   `--depth`, `--tool-style`, `--prompt-append`, `--tools-file`, model preset).
-   Errors stop the run here, before any service starts.
+1. Configuration validates CLI flags / `SessionConfig` (`--model`, `--base-url`,
+   `--max-turns`, `--depth`, `--prompt-append`). Errors stop the run here,
+   before any service starts.
 2. The environment is started in its Docker container or, on the developer
    path, connected (`--env-url`), and its description supplies arms, cameras,
    calibration, limits and instruction.
-3. The session binds the episode's tool modules (`scene`, `gripper`, `episode`,
-   plus optional `user_tools`) onto the executor.
+3. The session binds the episode's tool modules (`scene`, `gripper`, `episode`)
+   onto the executor.
 4. `NativeAgent` runs the tool-calling loop with per-turn camera observations
    and maintained state until `finish`, native termination, turn budget, or
    cancellation.
@@ -80,7 +80,6 @@ The bound episode supplies the callable schemas:
   | `gripper` | `move`, `set_gripper`, `check_move_feasibility` where supported | Arm pose goals/holds (`move`), stationary gripper actuation (`set_gripper`), and kinematic checks |
   | `scene` | `view_env_state`, `capture_scene`, `locate`, `get_robot_status` | Cameras, calibration, optional SAM3 URL and live state |
   | `episode` | `finish` | |
-  | `user_tools` | your `@tool` functions (every environment) | `--tools-file` |
 
 - **Action representations** (`act: [... action]`): `abs_eef`, `delta_eef` (through
   the environment's IK), `joint_abs`.

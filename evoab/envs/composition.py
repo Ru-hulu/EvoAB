@@ -19,7 +19,6 @@ class ToolModule:
     label: str = ""
     description: str = ""
     runtime_prompts: tuple[str, ...] = ()
-    compact_prompt_contributions: tuple | None = None
 
 
 @dataclass(frozen=True)
@@ -48,14 +47,12 @@ class ToolAssembly:
         return {tool.name: bound.module.policies[tool.name] for bound in self.bindings
                 for tool in bound.tools if tool.name in bound.module.policies}
 
-    def contributions_for(self, tool_names, style):
+    def contributions_for(self, tool_names):
         result = []
         for bound in self.bindings:
             if not any(tool.name in tool_names for tool in bound.tools):
                 continue
-            compact = bound.module.compact_prompt_contributions
-            result.extend(compact if style == "compact" and compact is not None
-                          else bound.provider.prompt_contributions)
+            result.extend(bound.provider.prompt_contributions)
         return tuple(result)
 
 

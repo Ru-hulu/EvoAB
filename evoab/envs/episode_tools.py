@@ -24,7 +24,7 @@ def configure_scene(session):
     perception = None
     if session.args.sam3_url and session.episode.description.environment.cameras:
         from evoab.servers.perception.client import PerceptionClient
-        perception = session.own(PerceptionClient(session.args.sam3_url, tracer=session.context.tracer))
+        perception = session.own(PerceptionClient(session.args.sam3_url))
     return SceneTools(session.episode, perception=perception)
 
 
@@ -32,13 +32,3 @@ SCENE_MODULE = ToolModule("scene", configure_scene, scene.tool_policies(),
     label="Scene perception", description="Measured state, calibrated multi-view capture and 2D segmentation.")
 EPISODE_MODULE = ToolModule("episode", lambda session: EpisodeTools(session.episode),
     episode.tool_policies(), label="Episode", description="Submit a completion claim; the environment decides success.")
-
-
-def configure_user_tools(session):
-    from evoab.tools.user import UserTools, load_tools, resolve_file
-    tools = load_tools(resolve_file(str(session.args.tools_file), None))
-    return UserTools(session.episode, tools)
-
-
-USER_TOOLS_MODULE = ToolModule("user_tools", configure_user_tools,
-    label="Your tools", description="Python functions marked with @tool in --tools-file.")

@@ -9,7 +9,6 @@ from evoab.envs.base import IntegrationOptions, IntegrationSpec
 from evoab.envs.composition import ToolModule
 from evoab.envs.episode_tools import EPISODE_MODULE, SCENE_MODULE
 from evoab.envs.prepared_episode import PreparedEpisodeSession
-from evoab.tools.clean import RESULT_NOTES
 from evoab.tools.gripper import provider as gripper
 from evoab.tools.gripper.provider import GripperTools
 
@@ -36,7 +35,6 @@ GRIPPER_MODULE = ToolModule(
     "gripper",
     lambda session: GripperTools(session.episode),
     gripper.tool_policies(),
-    compact_prompt_contributions=RESULT_NOTES,
     label="Gripper motion",
     description="Move the robot or check a planned motion against measured state.",
 )

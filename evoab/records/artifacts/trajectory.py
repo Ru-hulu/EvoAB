@@ -16,8 +16,8 @@ TRAJECTORY = "trajectory.jsonl"
 OUTCOME_FIELDS = ("task_success", "accepted", "failure_category")
 CONFIG_FIELDS = (
     "integration", "agent_backend", "model", "task", "instruction", "tool_return_mode",
-    "resource_scheduling", "tool_style", "tool_modules",
-    "max_turns", "episode_timeout_s", "reasoning_effort", "telemetry",
+    "resource_scheduling", "tool_modules",
+    "max_turns", "episode_timeout_s", "reasoning_effort",
 )
 EVENT_LABELS = {
     "SessionOpened": "Session Opened",
@@ -28,13 +28,8 @@ EVENT_LABELS = {
     "native_outcome": "Environment Outcome",
     "run_summary": "Run Summary",
     "verification_completed": "Verification Result",
-    "verification_accounting_pending": "Verification Call Awaiting Storage",
-    "ToolCallBatch": "Tool Call Batch",
     "ToolQueueSnapshot": "Tool Queue Snapshot",
     "AssistantText": "Assistant Message",
-    "ReasoningSummary": "Reasoning Summary",
-    "AgentActivity": "Agent Activity",
-    "ModelRequest": "Model Request",
     "ErrorEvent": "Error",
 }
 TOOL_EVENT_DETAILS = {"ToolCall": "Call", "ToolResult": "Receipt", "ToolExecution": "Execution"}
@@ -175,23 +170,6 @@ def write_start_failure(directory: Path, record: dict) -> None:
         os.fsync(stream.fileno())
 
 
-def verification_pending_receipts(directory: Path) -> set[str]:
-    """The final verdict can refer to calls whose ledger writes were pending at seal."""
-    receipts = set()
-    try:
-        with (directory / TRAJECTORY).open("rb") as stream:
-            for event in _latest_records(stream):
-                if event.get("type") == "verification_accounting_pending":
-                    receipts.add(event["attempt_id"])
-                elif event.get("type") == "verification_completed":
-                    receipts.update((event.get("verification") or {}).get("pending_call_ids", ()))
-                else:
-                    break
-    except FileNotFoundError:
-        pass
-    return receipts
-
-
 def _append_verification_event(stream, event: dict) -> None:
     """Append a sequenced event after the seal, discarding only a torn tail."""
     last_seq = next(record["event_seq"] for record in _latest_records(stream) if type(record.get("event_seq")) is int)
@@ -201,19 +179,6 @@ def _append_verification_event(stream, event: dict) -> None:
     stream.write(encode_event({**event, "event_seq": last_seq + 1, "timestamp": time()}).encode("utf-8"))
     stream.flush()
     os.fsync(stream.fileno())
-
-
-def note_pending_verifier_call(directory: Path, attempt_id: str) -> None:
-    """Keep a receipt in the sealed trajectory if writing the token ledger failed."""
-    try:
-        stream = (directory / TRAJECTORY).open("r+b")
-    except FileNotFoundError:
-        return
-    with stream:
-        fcntl.flock(stream, fcntl.LOCK_EX)
-        last = next(_latest_records(stream), {})
-        if last.get("type") in ("SessionClosed", "verification_accounting_pending", "verification_completed"):
-            _append_verification_event(stream, {"type": "verification_accounting_pending", "attempt_id": attempt_id})
 
 
 def append_verification(path: Path, verification: dict) -> None:

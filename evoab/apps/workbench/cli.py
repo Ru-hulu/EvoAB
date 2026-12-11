@@ -1,22 +1,19 @@
-"""``evoab models | benchmarks`` commands.
+"""``evoab benchmarks`` command.
 
-``--json`` prints machine-readable JSON for scripts and agents. API keys are
-read from standard input or an environment variable, never from command-line
-arguments.
+``--json`` prints machine-readable JSON for scripts and agents.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from types import SimpleNamespace
 from typing import Any
 
 from evoab.apps.workbench import benchmarks
 
-COMMANDS = ("models", "benchmarks")
+COMMANDS = ("benchmarks",)
 
 
 def _print_json(value: Any) -> None:
@@ -30,71 +27,6 @@ def _table(rows: list[list[Any]], header: list[str]) -> None:
         print("  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)).rstrip())
         if index == 0:
             print("  ".join("-" * w for w in widths))
-
-
-def _read_key(args) -> str | None:
-    if getattr(args, "key_env", None):
-        key = os.environ.get(args.key_env)
-        if not key:
-            sys.exit(f"environment variable {args.key_env} is empty")
-        return key
-    if getattr(args, "key_stdin", False):
-        return sys.stdin.readline().strip()
-    return None
-
-
-def _models(args) -> None:
-    from evoab.agent.models import catalog
-
-    action = args.action or "list"
-    if action == "list":
-        data = catalog.settings()
-        if args.json:
-            _print_json(data)
-            return
-        print("presets (use as --model):")
-        _table([[p["name"], p.get("resolved_provider") or p["provider"], p["model"], p.get("reasoning_effort") or "-",
-                 p.get("max_tokens"), p.get("context_window_tokens")] for p in data["presets"]],
-               ["PRESET", "PROVIDER", "MODEL", "EFFORT", "MAX_OUT", "CONTEXT"])
-        print("\nproviders:")
-        _table([[p["name"], p.get("label"), p.get("api_base") or p.get("default_api_base") or "(built-in)",
-                 ",".join((p.get("api") or {}).get("supported_apis") or p.get("request_apis") or [])]
-                for p in data["providers"] if p.get("configured")], ["KEY", "NAME", "API BASE", "APIS"])
-        return
-    if action == "catalog":
-        result = catalog.provider_models(args.provider, args.refresh)
-        if args.json:
-            _print_json(result)
-        else:
-            for row in result.get("models") or []:
-                print(row.get("id") if isinstance(row, dict) else row)
-        return
-    if action in ("add-provider", "set-provider"):
-        fields = {"name": args.name, "api_base": args.base_url, "thinking_style": args.reasoning_format}
-        if args.apis:
-            apis = args.apis.split(",")
-            fields["api"] = {"supportedApis": apis, "preferredApi": args.preferred_api or apis[0]}
-        if key := _read_key(args):
-            fields["api_key"] = key
-        if action == "add-provider":
-            result = catalog.save_provider(fields)
-        else:
-            fields.pop("name")
-            result = catalog.save_provider({k: v for k, v in fields.items() if v is not None}, existing=args.name)
-    elif action == "remove-provider":
-        result = catalog.delete_provider(args.name)
-    elif action in ("add-preset", "edit-preset"):
-        fields = {"name": args.new_name if action == "edit-preset" else args.name, "provider": args.provider,
-                  "model": args.model, "reasoning_effort": args.effort, "max_tokens": args.max_tokens,
-                  "context_window_tokens": args.context, "temperature": args.temperature}
-        fields = {k: v for k, v in fields.items() if v is not None}
-        result = catalog.save_preset(fields, existing=args.name if action == "edit-preset" else None)
-    elif action == "remove-preset":
-        result = catalog.delete_preset(args.name)
-    if args.json:
-        _print_json(result)
-    else:
-        print("saved")
 
 
 def _target(benchmark: str | None) -> tuple[str | None, str]:
@@ -183,7 +115,7 @@ def _tasks(args) -> None:
              t.get("max_steps") or "—", _clip(t.get("instruction") or "—", 70)] for t in tasks],
            ["TASK", *(["DIMENSION"] if dimensions else []), *(["ROBOT"] if embodiments else []),
             "MAX_STEPS", "INSTRUCTION"])
-    print(f"\nRun one:  evoab run --benchmark {args.benchmark} --task {tasks[0]['task']} --model PRESET")
+    print(f"\nRun one:  evoab run --benchmark {args.benchmark} --task {tasks[0]['task']} --model MODEL")
 
 
 def _previews(benchmark: str) -> None:
@@ -206,46 +138,6 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--json", action="store_true", help="Print the machine-readable payload")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    models = sub.add_parser("models", parents=[common], help="Model providers and presets (default: list)")
-    models.set_defaults(handler=_models)
-    mo = models.add_subparsers(dest="action")
-    p = mo.add_parser("list", parents=[common], help="Presets and configured providers")
-    p.set_defaults(handler=_models)
-    p = mo.add_parser("catalog", parents=[common], help="Models a provider offers")
-    p.add_argument("provider")
-    p.add_argument("--refresh", action="store_true")
-    p.set_defaults(handler=_models)
-    for name, help_text in (("add-provider", "Add an OpenAI-compatible or Anthropic-compatible provider"),
-                            ("set-provider", "Change a provider (also sets keys of built-in providers)")):
-        p = mo.add_parser(name, parents=[common], help=help_text)
-        p.add_argument("name", help="Display name (add-provider) or provider key (set-provider)")
-        p.add_argument("--base-url", required=name == "add-provider")
-        p.add_argument("--apis", help="Supported request APIs, e.g. chat_completions,responses or anthropic_messages")
-        p.add_argument("--preferred-api")
-        p.add_argument("--reasoning-format", choices=("thinking_type", "enable_thinking", "reasoning_split"))
-        key = p.add_mutually_exclusive_group()
-        key.add_argument("--key-stdin", action="store_true", help="Read the API key from the first line of standard input")
-        key.add_argument("--key-env", metavar="VAR", help="Read the API key from this environment variable")
-        p.set_defaults(handler=_models)
-    p = mo.add_parser("remove-provider", parents=[common])
-    p.add_argument("name")
-    p.set_defaults(handler=_models)
-    for name in ("add-preset", "edit-preset"):
-        p = mo.add_parser(name, parents=[common], help="Create or change a model preset")
-        p.add_argument("name")
-        if name == "edit-preset":
-            p.add_argument("--new-name")
-        p.add_argument("--provider", required=name == "add-preset")
-        p.add_argument("--model", required=name == "add-preset")
-        p.add_argument("--effort")
-        p.add_argument("--max-tokens", type=int)
-        p.add_argument("--context", type=int, help="Context window tokens")
-        p.add_argument("--temperature", type=float)
-        p.set_defaults(handler=_models)
-    p = mo.add_parser("remove-preset", parents=[common])
-    p.add_argument("name")
-    p.set_defaults(handler=_models)
-
     bm = sub.add_parser("benchmarks", help="Benchmarks and their tasks (images: evoab images)").add_subparsers(
         dest="action", required=True)
     p = bm.add_parser("list", parents=[common], help="Benchmarks and whether their image is pulled")
@@ -260,18 +152,16 @@ def build_parser() -> argparse.ArgumentParser:
     p = bm.add_parser("previews", parents=[common], help="Download optional expert preview videos (LIBERO-PRO)")
     p.add_argument("benchmark")
     p.set_defaults(handler=_benchmarks)
-    p = bm.add_parser("check", parents=[common], help="Check Docker, GPU containers, disk and model presets for deployment")
+    p = bm.add_parser("check", parents=[common], help="Check Docker, GPU containers, disk and OpenAI client for deployment")
     p.set_defaults(handler=_benchmarks)
     return parser
 
 
 def main(argv: list[str]) -> int:
-    from evoab.agent.models import catalog
-
     args = build_parser().parse_args(argv)
     try:
         args.handler(args)
-    except (catalog.CatalogError, ValueError, RuntimeError) as error:
+    except (ValueError, RuntimeError) as error:
         print(f"evoab {args.command}: {error}", file=sys.stderr)
         return 2
     return 0

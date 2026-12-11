@@ -17,7 +17,6 @@ def build_run_result(
     outcome,
     storage_errors=None,
     artifact_storage=None,
-    timing=None,
 ) -> dict:
     """Combine the episode outcome, agent result and persistence status into a run record."""
     from evoab.config import public_config
@@ -41,7 +40,6 @@ def build_run_result(
         "instruction": args.instruction,
         "tool_return_mode": getattr(args, "tool_return_mode", "immediate"),
         "resource_scheduling": getattr(args, "resource_scheduling", "per-resource"),
-        "tool_style": getattr(args, "tool_style", None),
         "tool_modules": list(getattr(args, "tool_modules", ())),
         "suite": env_meta.get("suite"),
         "task_id": env_meta.get("task_id", env_meta.get("task")),
@@ -54,14 +52,13 @@ def build_run_result(
         "max_turns": args.max_turns,
         "episode_timeout_s": args.episode_timeout_s,
         "reasoning_effort": args.reasoning_effort,
-        "telemetry": getattr(args, "telemetry", "off"),
         "elapsed_s": round(elapsed_s, 1),
         "error": error_msg or (agent_result.error if agent_result else None),
         "agent_message": agent_result.message[:1000] if agent_result and agent_result.message else None,
         "provider_log_path": agent_result.provider_log_path if agent_result else None,
     }
-    if timing:
-        record["timing"] = dict(timing)
+    if agent_result is not None and agent_result.usage:
+        record["usage"] = dict(agent_result.usage)
     if pending := outcome.metadata.get("pending_request_id"):
         record["pending_request_id"] = pending
     errors = dict(storage_errors or {})

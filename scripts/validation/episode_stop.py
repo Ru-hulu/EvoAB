@@ -1,4 +1,4 @@
-"""Exercise episode stops with the real session, planner, scheduler and protocol client on CPU."""
+"""Exercise episode stops with the real session, native OpenAI loop, scheduler and protocol client on CPU."""
 from __future__ import annotations
 
 import asyncio
@@ -12,13 +12,10 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
-from nanobot.llm_usage.types import LLMUsage
-from nanobot.providers.base import LLMProvider, LLMResponse, ToolCallRequest
 from PIL import Image
 
 from evoab import AgentConfig, Session
-from evoab.agent.models.catalog import ModelClient
-from evoab.agent.models.provider import EpisodeProvider
+from evoab.agent.client import Completion, OpenAIClient, ToolCallItem
 from evoab.envs.protocol.client import EnvironmentClient
 from evoab.envs.protocol.contracts import EnvironmentState
 from evoab.records.artifacts.store import ArtifactStore
@@ -88,8 +85,15 @@ class EpisodeWire:
 
 
 def calls(*tools):
-    return LLMResponse(content=None, finish_reason="tool_calls", usage=LLMUsage.reported(input_tokens=8, output_tokens=3),
-                       tool_calls=[ToolCallRequest(f"call-{i}", name, args) for i, (name, args) in enumerate(tools)])
+    return Completion(
+        content="",
+        finish_reason="tool_calls",
+        usage={"requests": 1, "input_tokens": 8, "output_tokens": 3, "total_tokens": 11},
+        tool_calls=tuple(
+            ToolCallItem(f"call-{i}", name, args, json.dumps(args))
+            for i, (name, args) in enumerate(tools)
+        ),
+    )
 
 
 FINISH = ("finish", {"status": "success", "summary": "The cup is on the tray."})
@@ -106,38 +110,24 @@ class Stops(unittest.TestCase):
         self.requests = []
         self.responses = []
         self.stack.enter_context(patch.object(EnvironmentClient, "_request", side_effect=self.wire.request))
-        self.stack.enter_context(patch("evoab.agent.models.catalog.presets", return_value=[{"name": "fixture"}]))
         requests, responses = self.requests, self.responses
 
-        class Provider(LLMProvider):
-            def get_default_model(self):
-                return "fixture"
+        class FakeClient(OpenAIClient):
+            async def chat(self, messages, *, tools=None, tool_choice=None):
+                async def _send():
+                    requests.append({"messages": messages, "tools": tools})
+                    response = responses.pop(0)
+                    return await response() if callable(response) else response
 
-            async def chat(self, **kwargs):
-                requests.append(kwargs)
-                response = responses.pop(0)
-                return await response() if callable(response) else response
+                if self.control is not None:
+                    return await self.control.model_call(_send)
+                return await _send()
 
-            chat_stream_with_retry = chat
-            chat_with_retry = chat
-
-        class Client(ModelClient):
-            model, max_tokens, reasoning_effort = "fixture", 64, None
-            preset, provider_name, temperature = "fixture", "fixture", 0.0
-            context_window_tokens = 200_000
-
-            def __init__(self, preset, *, reasoning_effort, control):
-                self._loop = asyncio.new_event_loop()
-                self._provider = EpisodeProvider(Provider(provider_name="fixture"), control)
-
-            def close(self):
-                self._loop.close()
-
-        self.stack.enter_context(patch("evoab.agent.models.catalog.ModelClient", Client))
+        self.stack.enter_context(patch("evoab.agent.loop.OpenAIClient", FakeClient))
 
     def session(self, *, agent=True):
         session = Session(config(agent=AgentConfig(model="fixture") if agent else None,
-                                 output_dir=self.root, telemetry="off"))
+                                 output_dir=self.root))
         self.stack.callback(session.close)
         return session.start()
 
@@ -149,6 +139,7 @@ class Stops(unittest.TestCase):
         self.assertEqual(result.record["agent_message"], FINISH[1]["summary"])
         self.assertEqual((result.record["turns_used"], result.record["stop_reason"]), (1, "completion_claimed"))
         self.assertEqual((session._agent_result.tool_calls, session._agent_result.usage["total_tokens"]), (1, 11))
+        self.assertEqual(result.record["usage"]["total_tokens"], 11)
         self.assertIs(result.task_success, False)
         self.assertEqual(read_run_records(result.session_dir).native_outcome,
                          {"task_success": False, "stop_reason": "fixture_verdict"})
@@ -164,12 +155,6 @@ class Stops(unittest.TestCase):
         self.assertIn("native step 1", result.record["agent_message"])
         self.assertIs(result.task_success, False)
 
-    def test_oversized_fixed_context_stops_before_model_or_motion(self):
-        with patch("evoab.agent.models.catalog.ModelClient.context_window_tokens", 128):
-            result = self.session().run_agent()
-        self.assertEqual((self.requests, self.wire.steps), ([], []))
-        self.assertIn("exceeds the local context budget", result.record["error"])
-
     def test_native_ended_receipt_suppresses_followup(self):
         self.wire.native_end = 1
         self.wire.task_success = True
@@ -179,7 +164,7 @@ class Stops(unittest.TestCase):
         self.assertEqual(result.record["stop_reason"], "episode_ended")
 
     def test_normal_text_and_nonterminal_progress(self):
-        self.responses.extend([calls(MOVE), LLMResponse(content="The next role can continue.")])
+        self.responses.extend([calls(MOVE), Completion(content="The next role can continue.", finish_reason="stop")])
         result = self.session().run_agent()
         self.assertEqual((len(self.requests), len(self.wire.steps)), (2, 1))
         self.assertEqual(result.record["agent_message"], "The next role can continue.")

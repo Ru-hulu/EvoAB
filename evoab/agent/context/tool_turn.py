@@ -7,9 +7,6 @@ import json
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
-from nanobot.agent.context_governance import ContextGovernor, ModelRequestState
-from nanobot.providers.base import ProviderCallContext
-
 Message = dict[str, Any]
 
 
@@ -529,15 +526,9 @@ def latest_tool_turn(
     return [*prefix, *messages[len(initial):]] if slot is not None else messages
 
 
-async def no_history_summary(history: list[Message], previous_summary: str | None) -> None:
-    """The SDK reports a context limit if the fixed prompt and one turn cannot fit."""
-    return None
-
-
 def turn_observation_message(metadata: Mapping[str, Any], images: Sequence[Any]) -> Message:
     """Build one user message carrying the current turn's frozen observation metadata and RGB images."""
-    from nanobot.utils.helpers import build_image_content_blocks
-    from evoab.agent.calls import encode_model_image
+    from evoab.agent.calls import build_image_content_blocks, encode_model_image
 
     snapshot_id = metadata.get("snapshot_id")
     blocks: list[dict[str, Any]] = [
@@ -553,8 +544,8 @@ def turn_observation_message(metadata: Mapping[str, Any], images: Sequence[Any])
     return {"role": "user", "content": blocks}
 
 
-class ToolTurnContext(ContextGovernor):
-    """Project each request before SDK normalization, budget checks and retries."""
+class ToolTurnContext:
+    """Project the maintained state slots, latest tool batch, and fresh observation for each request."""
 
     def __init__(
         self,
@@ -565,17 +556,13 @@ class ToolTurnContext(ContextGovernor):
         current_robot_state: Mapping[str, Any] | None = None,
         observation_provider: Callable[[], tuple[dict[str, Any], list[Any]] | None] | None = None,
     ) -> None:
-        super().__init__()
         self.initial_messages = initial
         self.arm_control_frames = dict(arm_control_frames or {})
         self.initial_robot_state = dict(initial_robot_state) if _is_pose_snapshot(initial_robot_state) else None
         self.current_robot_state = dict(current_robot_state) if _is_pose_snapshot(current_robot_state) else None
         self.observation_provider = observation_provider
 
-    async def prepare_request(
-        self, state: ModelRequestState, messages: list[Message], *,
-        tool_definitions: list[Message] | None, transcript: list[Message] | None = None,
-    ) -> tuple[list[Message], ProviderCallContext | None]:
+    async def prepare_messages(self, messages: list[Message]) -> list[Message]:
         window = latest_tool_turn(
             self.initial_messages,
             messages,
@@ -588,5 +575,4 @@ class ToolTurnContext(ContextGovernor):
             if provided is not None:
                 obs_metadata, obs_images = provided
                 window = [*window, turn_observation_message(obs_metadata, obs_images)]
-        # A provider continuation could bring older turns back into the request.
-        return await super().prepare_request(state, window, tool_definitions=tool_definitions, transcript=None)
+        return window

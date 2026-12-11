@@ -18,8 +18,8 @@ from evoab.envs.protocol.contracts import (
     StepReceipt, StepRequest, TorsoCommand, TorsoState,
 )
 from evoab.envs.protocol.service import EnvironmentService
-from evoab.tools.clean import state_view
 from evoab.tools.gripper.provider import GripperTools
+from evoab.tools.presentation import state_for_model
 from evoab.tools.scene.provider import SceneTools
 
 
@@ -138,7 +138,7 @@ class BodyMotionChecks(unittest.TestCase):
 
     def test_measured_body_state_is_visible(self):
         status = SceneTools(self.episode).get_robot_status().extra
-        initial = state_view(self.initial.model_dump(), initial=True)
+        initial = state_for_model(self.initial.model_dump())
         for group in ("base", "torso"):
             self.assertEqual(status[group], getattr(self.initial, group).model_dump())
             self.assertEqual(initial[group], status[group])

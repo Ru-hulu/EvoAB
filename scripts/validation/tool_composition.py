@@ -97,7 +97,6 @@ def assembled(configuration, directory, *, command="run", calibrated=True,
             if assembly is not None:
                 assembly.executor.close()
                 assembly.integration_session.close()
-                assembly.telemetry.close()
                 assembly.artifacts.close()
             assert environment.closed, "Environment leaked"
 
@@ -124,41 +123,6 @@ class CompositionChecks(unittest.TestCase):
                     self.assertEqual(result.status, "completed")
                     self.assertTrue(result.output.success)
 
-    def test_user_tools(self):
-        self.directory.mkdir(parents=True, exist_ok=True)
-        file = self.directory / "my_tools.py"
-        file.write_text(
-            "from evoab import tool\n"
-            "@tool\n"
-            "def greet(robot, name: str, times: int = 1) -> str:\n"
-            "    \"\"\"Say hello.\"\"\"\n"
-            "    return 'hello ' * times + name\n"
-            "@tool\n"
-            "def look(robot) -> str:\n"
-            "    \"\"\"Read the environment state through another tool.\"\"\"\n"
-            "    return str(robot.view_env_state(cameras=['missing']))\n"
-            "@tool\n"
-            "def settle(robot, steps: int) -> dict:\n"
-            "    \"\"\"Move arm through the move tool.\"\"\"\n"
-            "    return {'held': robot.move(targets=[{'arm': 'arm', 'pose': [0, 0, 0, 0, 0, 0]}], max_steps=steps)['success']}\n")
-        cfg = config(tools_file=file)
-        with assembled(cfg, self.directory) as (assembly, _):
-            schemas = {item["name"]: item for item in assembly.executor.get_tool_schemas()}
-            self.assertEqual(schemas["greet"]["description"].split("\n")[0], "Say hello.")
-            self.assertEqual(schemas["greet"]["input_schema"]["required"], ["name"])
-            self.assertEqual(assembly.executor.call("greet", {"name": "arm", "times": 2}).output.extra,
-                             {"result": "hello hello arm"})
-            self.assertFalse(assembly.executor.call("greet", {"times": 2}).output.success)
-            nested = assembly.executor.call("look", {}).output
-            self.assertFalse(nested.success)
-            self.assertIn("view_env_state failed", nested.error)
-            started = assembly.executor.submit("settle", {"steps": 1})
-            output = started.output or assembly.executor.job_result(started.job_id, 5).output
-            self.assertEqual(output.extra, {"held": True})
-        with self.assertRaisesRegex(ValueError, "first parameter must be `robot`"):
-            file.write_text("from evoab import tool\n@tool\ndef bad(x: int) -> str:\n    \"\"\"Doc.\"\"\"\n")
-            config(tools_file=file).resolve()
-
     def test_surface_follows_the_connected_episode(self):
         cfg = config()
         base = {"move", "set_gripper", "capture_scene", "view_env_state", "finish"}
@@ -172,7 +136,7 @@ class CompositionChecks(unittest.TestCase):
                     cfg, self.directory, calibrated=False, capabilities=capabilities) as (assembly, _):
                 self.assertEqual(surface(assembly), base | extra)
                 recorded = json.loads((self.directory / "tools.json").read_text())
-                self.assertEqual(recorded, assembly.entry_executor.get_tool_schemas())
+                self.assertEqual(recorded, assembly.executor.get_tool_schemas())
         with assembled(config(sam3_url="http://perception.invalid"), self.directory,
                        calibrated=False) as (assembly, _):
             locate = next(spec for spec in assembly.executor.get_tool_schemas() if spec["name"] == "locate")
@@ -187,11 +151,12 @@ class CompositionChecks(unittest.TestCase):
             spec = load_integration(integration).get_integration_spec()
             parser = build_parser(spec)
             argv = ["run", "--benchmark", integration, "--model", "fixture",
+                    "--base-url", "https://api.example.invalid/v1",
                     "--task", "validation-task", "--env-url", "http://fixture.invalid",
-                    "--tool-style", "compact", "--max-turns", "7", "--no-depth"]
-            args = resolve_settings(parser.parse_args(argv), spec, agent_enabled=False)
-            self.assertEqual((args.tool_style, args.tool_return_mode, args.max_turns, args.depth),
-                             ("compact", "immediate", 7, False))
+                    "--max-turns", "7", "--no-depth"]
+            args = resolve_settings(parser.parse_args(argv), spec, agent_enabled=True)
+            self.assertEqual((args.model, args.base_url, args.tool_return_mode, args.max_turns, args.depth),
+                             ("fixture", "https://api.example.invalid/v1", "immediate", 7, False))
         self.assertFalse({"isaacsim", "mujoco", "torch"} & set(sys.modules))
 
     def test_read_only_episode_omits_motion_and_its_prompt(self):
@@ -297,15 +262,15 @@ class CompositionChecks(unittest.TestCase):
             admitted = getattr(admitted, "SUITE_BUDGETS", None) or admitted.SUITES
             self.assertEqual({s.name for s in load_integration(name).get_integration_spec().suites}, set(admitted))
 
-    def test_compact_results_keep_every_supported_tool(self):
+    def test_initial_observation_keeps_every_supported_tool(self):
         observation = patch("evoab.envs.prepared_episode.Episode.observation", return_value={})
         images = patch("evoab.tools.scene.perception.snapshot_images", return_value=[])
         metadata = patch("evoab.tools.scene.perception.snapshot_metadata", return_value={"snapshot_id": "fixture"})
         with observation, images, metadata, \
-                assembled(config(tool_style="compact", initial_observation=True), self.directory, calibrated=False) as (assembly, _):
+                assembled(config(initial_observation=True), self.directory, calibrated=False) as (assembly, _):
             self.assertEqual(surface(assembly), {"move", "set_gripper", "capture_scene", "view_env_state", "finish"})
             prompt = assembly.build_prompt("Fixture").flatten()
-            self.assertIn("Clean result format", prompt)
+            self.assertIn("Initial RGB observation", prompt)
             self.assertTrue((self.directory / "initial_observation.json").is_file())
 
 
