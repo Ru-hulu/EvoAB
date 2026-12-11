@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from evoab.agent.context import TOOL_CONTEXT
 from evoab.agent.context.prompt import PromptContext, assemble_prompt, get_prompt_builder
 from evoab.agent.contracts import AgentInterrupted
 from evoab.agent.loop import NativeAgent
@@ -25,15 +24,18 @@ from evoab.records.artifacts.records import RunResult
 from evoab.records.artifacts.run import build_run_result, normalize_run_result
 from evoab.records.artifacts.store import ArtifactStore
 from evoab.records.artifacts.trajectory import TRAJECTORY, compact_summary, read_run_records, write_start_failure
-from evoab.records.artifacts.usage import LLM_CALLS_FILE, collect_run_timing, flush_run_calls
-from evoab.records.events import AgentRunFinished, ErrorEvent, Event, EventBus, SessionClosed, SessionOpened
-from evoab.records.events.core import RunSummary
-from evoab.records.events.subscribers import EventJsonlSubscriber, EventSubscriptions
-from evoab.records.telemetry import TelemetrySession, create_telemetry
-from evoab.records.telemetry.logging import get_logger
+from evoab.records.events import (
+    AgentRunFinished,
+    ErrorEvent,
+    Event,
+    EventLog,
+    RunSummary,
+    SessionClosed,
+    SessionOpened,
+)
+from evoab.records.logging import get_logger
 from evoab.runtime import ToolExecutor, connect_execution_events, create_executor
 from evoab.runtime.episode import EpisodeControl
-from evoab.runtime.views import ToolView
 from evoab.tools.client import ToolClient
 from evoab.tools.toolkit import Toolkit
 
@@ -48,9 +50,7 @@ class SessionAssembly:
     integration_session: IntegrationSession
     session_dir: Path
     artifacts: ArtifactStore
-    telemetry: TelemetrySession
     allow_automatic_retry: bool = True
-    entry_executor: ToolExecutor | None = None
     initial_robot_state: dict[str, Any] | None = None
 
 
@@ -123,24 +123,17 @@ def assemble_session(args, *, control: EpisodeControl | None = None) -> SessionA
     session_dir = Path(getattr(args, "_session_dir", None) or Path(output_dir) / session_id).resolve()
     session_dir.mkdir(parents=True, exist_ok=True)
     (session_dir / "scratch").mkdir(exist_ok=True)
-    telemetry = create_telemetry(
-        session_dir, getattr(args, "telemetry", "off"), component="harness"
-    )
 
     artifacts = ArtifactStore(session_dir)
     try:
         integration_mod = load_integration(args.integration)
         integration_spec = integration_mod.get_integration_spec()
         modules = integration_spec.tool_modules
-        if getattr(args, "tools_file", None):
-            from evoab.envs.episode_tools import USER_TOOLS_MODULE
-            modules = (*modules, USER_TOOLS_MODULE)
         session = integration_spec.create_session(
             IntegrationContext(
                 args=args,
                 session_dir=session_dir,
                 artifacts=artifacts,
-                tracer=telemetry.tracer,
                 tool_modules=modules,
                 control=control,
             )
@@ -150,15 +143,6 @@ def assemble_session(args, *, control: EpisodeControl | None = None) -> SessionA
 
         assembly = session.tool_assembly
         args.tool_modules = tuple(bound.module.name for bound in assembly.bindings)
-        telemetry.annotate(
-            integration=args.integration,
-            agent_backend=args.agent_backend,
-            model=args.model,
-            agent_context=TOOL_CONTEXT,
-            tool_return_mode=args.tool_return_mode,
-            resource_scheduling=args.resource_scheduling,
-            tool_modules=args.tool_modules,
-        )
 
         tools = assembly.tools
         policies = assembly.policies
@@ -170,20 +154,12 @@ def assemble_session(args, *, control: EpisodeControl | None = None) -> SessionA
         toolkit.register_tools(sorted(tools, key=lambda tool: tool.name))
         listeners = tuple(listener for provider in assembly.providers for listener in getattr(provider, "listeners", ()))
         execution_mode = getattr(args, "execution_mode", None) or integration_spec.execution_mode
-        telemetry.annotate(execution_mode=execution_mode)
         executor = create_executor(
-            execution_mode, toolkit, policies, listeners=listeners, tracer=telemetry.tracer,
+            execution_mode, toolkit, policies, listeners=listeners,
             tool_return_mode=args.tool_return_mode,
             resource_scheduling=args.resource_scheduling,
         )
-        for provider in assembly.providers:
-            if hasattr(provider, "bind_executor"):  # tools that call other tools (user @tool functions)
-                provider.bind_executor(executor)
-        entry_executor: ToolExecutor = executor
-        if args.tool_style == "compact":
-            from evoab.tools.clean import result_view
-            entry_executor = ToolView(executor, tool_names, role="main", model_view=result_view)
-        schemas = entry_executor.get_tool_schemas()
+        schemas = executor.get_tool_schemas()
         (session_dir / "tools.json").write_text(
             json.dumps(schemas, indent=2, allow_nan=False) + "\n"
         )
@@ -198,7 +174,6 @@ def assemble_session(args, *, control: EpisodeControl | None = None) -> SessionA
             task="",
             episode=session.episode,
             session_dir=session_dir,
-            style=args.tool_style,
             initial_observation=args.initial_observation,
             tool_return_mode=args.tool_return_mode,
             resource_scheduling=args.resource_scheduling,
@@ -232,13 +207,16 @@ def assemble_session(args, *, control: EpisodeControl | None = None) -> SessionA
                     "Robot reference resources (read-only exact paths; use native file tools when needed):\n"
                     + json.dumps(references, allow_nan=False)))
             if initial_metadata is not None:
-                from evoab.tools.clean import result_view
-                model_metadata = result_view(initial_metadata, initial=True)
+                from evoab.tools.presentation import round_physical, state_for_model
+                model_metadata = round_physical({
+                    **initial_metadata,
+                    "state": state_for_model(initial_metadata["state"]),
+                })
                 base_prompt = replace(base_prompt, images=initial_images).append(
-                    user="Initial RGB observation (images in observation.image_cameras order):\n"
+                    user="Initial RGB observation (images in image_cameras order):\n"
                          + json.dumps(model_metadata, allow_nan=False, separators=(",", ":")),
                 )
-            for contribution in assembly.contributions_for(tool_names, args.tool_style):
+            for contribution in assembly.contributions_for(tool_names):
                 base_prompt = base_prompt.append(
                     system=contribution.system, user=contribution.user, source=contribution.source,
                 )
@@ -253,14 +231,12 @@ def assemble_session(args, *, control: EpisodeControl | None = None) -> SessionA
             integration_session=session,
             session_dir=session_dir,
             artifacts=artifacts,
-            telemetry=telemetry,
             allow_automatic_retry=integration_spec.allow_automatic_retry,
-            entry_executor=entry_executor,
             initial_robot_state=_snapshot_robot_state(session.episode, source="initial"),
         )
     except BaseException as exc:
         # Stop producers and finish persistence before publishing even a failed startup.
-        for resource in (executor, session, telemetry):
+        for resource in (executor, session):
             close_resource(resource)
         artifact_storage = finish_artifacts(artifacts)
         try:
@@ -327,8 +303,7 @@ class Session:
         self._control = EpisodeControl()
         self._tools = None
         self.result: RunResult | None = None
-        self.events = EventBus()
-        self._subscriptions = EventSubscriptions(self.events)
+        self.events = EventLog()
 
     @classmethod
     def _from_resolved(cls, args):
@@ -373,10 +348,10 @@ class Session:
                 )
             self._assembly = assemble_session(args, control=self._control)
             assembly = self._assembly
-            self._subscriptions.add(EventJsonlSubscriber(assembly.session_dir, artifacts=assembly.artifacts))
+            self.events.open(assembly.session_dir, artifacts=assembly.artifacts)
             assembly.toolkit.set_event_bus(self.events)
             connect_execution_events(assembly.executor, self.events)
-            self._tools = ToolClient(assembly.entry_executor, self._require_active)
+            self._tools = ToolClient(assembly.executor, self._require_active)
             if args.instruction is None:
                 args.instruction = assembly.integration_session.episode.instruction
             self.events.emit(SessionOpened(integration=args.integration, instruction=args.instruction))
@@ -391,7 +366,7 @@ class Session:
             else:
                 self._closed = True
                 close_resource(self._agent)
-                close_resource(self._subscriptions)
+                close_resource(self.events)
             raise
 
     def run_agent(self) -> RunResult:
@@ -410,24 +385,23 @@ class Session:
         error_msg = None
         try:
             logger.info("Task: %s", args.instruction)
-            with assembly.telemetry.tracer.span("agent.run", agent_backend=args.agent_backend, model=args.model):
-                episode = assembly.integration_session.episode
-                environment = None if episode is None else episode.description.environment
-                current_robot_state = _snapshot_robot_state(episode, source="initial") or assembly.initial_robot_state
-                self._agent_result = _run_agent(
-                    self._agent,
-                    prompt=assembly.build_prompt(args.instruction),
-                    task=args.instruction,
-                    toolkit=assembly.toolkit,
-                    executor=assembly.entry_executor,
-                    max_turns=args.max_turns,
-                    event_bus=self.events,
-                    session_dir=assembly.session_dir,
-                    environment=environment,
-                    initial_robot_state=assembly.initial_robot_state,
-                    current_robot_state=current_robot_state,
-                    observation_provider=_turn_observation_provider(episode),
-                )
+            episode = assembly.integration_session.episode
+            environment = None if episode is None else episode.description.environment
+            current_robot_state = _snapshot_robot_state(episode, source="initial") or assembly.initial_robot_state
+            self._agent_result = _run_agent(
+                self._agent,
+                prompt=assembly.build_prompt(args.instruction),
+                task=args.instruction,
+                toolkit=assembly.toolkit,
+                executor=assembly.executor,
+                max_turns=args.max_turns,
+                event_bus=self.events,
+                session_dir=assembly.session_dir,
+                environment=environment,
+                initial_robot_state=assembly.initial_robot_state,
+                current_robot_state=current_robot_state,
+                observation_provider=_turn_observation_provider(episode),
+            )
             _log_agent_result(self._agent_result)
         except KeyboardInterrupt as error:
             self.cancel()
@@ -450,7 +424,7 @@ class Session:
         """Observe events; callback failures are recorded without aborting execution."""
         if self._closed:
             raise RuntimeError("Session is closed")
-        self._subscriptions.add(callback)
+        self.events.subscribe(callback)
 
     def cancel(self) -> None:
         """Request planner cancellation; this is not a physical emergency stop."""
@@ -462,17 +436,16 @@ class Session:
             return self.result
         self._closed = True
         if self._assembly is None:
-            close_resource(self._subscriptions)
+            close_resource(self.events)
             return None
         assembly = self._assembly
         pending_job = None
         try:
             self.result, pending_job = _finalize_run(
-                assembly, self._subscriptions, self._args, self._agent_result, error, self._started,
-                ready_at=self._ready_at, agent_started_at=self._agent_started_at, bus=self.events,
+                assembly, self.events, self._args, self._agent_result, error, self._started,
             )
         finally:
-            for resource in (self._agent, assembly.integration_session, assembly.telemetry):
+            for resource in (self._agent, assembly.integration_session):
                 close_resource(resource)
         if pending_job is not None and self.result is not None:
             self.result = _run_post_seal_verification(
@@ -539,18 +512,13 @@ def _log_agent_result(result):
 
 def _finalize_run(
     assembly,
-    subscriptions,
+    events: EventLog,
     args,
     result,
     error_msg,
     started,
-    *,
-    ready_at: float | None = None,
-    agent_started_at: float | None = None,
-    bus,
 ) -> tuple[RunResult, Any]:
     """Drain physical work, seal the episode, then publish its result."""
-    finalize_started_at = time.time()
     lifecycle_outcome: EpisodeOutcome | None = (
         EpisodeOutcome(
             success=None,
@@ -608,27 +576,10 @@ def _finalize_run(
         outcome = replace(outcome, retryable=False)
     task_success = outcome.success
 
-    storage_errors = {**(storage_errors or {}), **subscriptions.errors} or None
-    try:
-        flush_run_calls(assembly.session_dir)
-    except OSError as error:
-        storage_errors = {**(storage_errors or {}), LLM_CALLS_FILE: str(error)}
+    storage_errors = {**(storage_errors or {}), **events.errors} or None
     artifact_storage = finish_artifacts(assembly.artifacts)
     finally_error = None
     finished_at = time.time()
-    try:
-        timing = collect_run_timing(
-            assembly.session_dir,
-            started_at=started,
-            ready_at=ready_at,
-            agent_started_at=agent_started_at,
-            finalize_started_at=finalize_started_at,
-            finished_at=finished_at,
-        )
-    except Exception as error:  # noqa: BLE001 - timing summary must never block sealing.
-        logger.warning("Could not collect run timing: %s", error)
-        storage_errors = {**(storage_errors or {}), "timing": f"{type(error).__name__}: {error}"}
-        timing = None
     record = build_run_result(
         args,
         agent_result=result,
@@ -637,7 +588,6 @@ def _finalize_run(
         outcome=outcome,
         storage_errors=storage_errors,
         artifact_storage=artifact_storage,
-        timing=timing,
     )
     verifier_url = getattr(args, "verifier_url", None)
     verifier_model = getattr(args, "verifier_model", None)
@@ -651,8 +601,7 @@ def _finalize_run(
         episode = assembly.integration_session.episode
         if getattr(episode, "outcome", None) is None or "native_outcome" in errors:
             unavailable.append("native_outcome")
-        trajectory_failed = any(EventJsonlSubscriber.__name__ in key.split("/") for key in errors)
-        if trajectory_failed or "sample_index" in errors or not candidate.trajectory_path.is_file():
+        if events.trajectory_failed or "sample_index" in errors or not candidate.trajectory_path.is_file():
             unavailable.append(TRAJECTORY)
         if unavailable:
             record["verification"] = {"status": "incomplete", "missing_inputs": unavailable,
@@ -661,20 +610,20 @@ def _finalize_run(
             job = candidate
             pending = {"request_id": str(job.request_id), "status": "pending"}
             if verifier_model:
-                pending["preset"] = verifier_model
+                pending["model"] = verifier_model
             record["verification"] = pending
     record = normalize_run_result(assembly.session_dir, record)
     try:
-        bus.emit(RunSummary(summary=compact_summary(record)))
-        bus.emit(SessionClosed(task_success=outcome.success, accepted=outcome.accepted,
-                               failure_category=outcome.failure_category))
+        events.emit(RunSummary(summary=compact_summary(record)))
+        events.emit(SessionClosed(task_success=outcome.success, accepted=outcome.accepted,
+                                  failure_category=outcome.failure_category))
     except Exception as error:
         finally_error = error
     finally:
-        close_resource(subscriptions)
-    if subscriptions.errors:
-        record.setdefault("storage_errors", {}).update(subscriptions.errors)
-    if any(EventJsonlSubscriber.__name__ in key.split("/") for key in subscriptions.errors):
+        close_resource(events)
+    if events.errors:
+        record.setdefault("storage_errors", {}).update(events.errors)
+    if events.trajectory_failed:
         finally_error = finally_error or RuntimeError("Trajectory could not be sealed")
     if finally_error:
         logger.error("Failed to seal trajectory: %s", finally_error)
@@ -718,7 +667,7 @@ def _run_post_seal_verification(
     elif verifier_model:
         from evoab.servers.verifier.server import process_job
         try:
-            process_job(job, session_dir.parent.resolve(), model_preset=verifier_model)
+            process_job(job, session_dir.parent.resolve(), model=verifier_model)
         except BaseException as error:  # noqa: BLE001 - persist failed status even on interrupt so runs never stick pending.
             is_interrupt = not isinstance(error, Exception)
             reason = "Verification interrupted before completion" if is_interrupt else f"Verification failed: {error}"

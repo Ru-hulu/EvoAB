@@ -24,14 +24,14 @@ families are examples of this architecture, not a closed list of allowed tools.
 | Layer | Responsibility |
 |---|---|
 | `cli.py`, `config.py`, `session.py` | Resolve configuration and assemble/own the single-agent run lifecycle |
-| `agent/` | The built-in tool-calling agent: `loop.py` runs the model over robot tools; `context/` prompt and per-turn state/observation assembly; `models/` presets and client |
-| `tools/` | Define model-visible tool schemas, handlers, orchestration, feedback and resource requirements (`gripper`, `scene`, `episode`, `@tool`) |
+| `agent/` | The built-in tool-calling agent: `loop.py` runs the native OpenAI-compatible loop over robot tools; `client.py` wraps `openai.AsyncOpenAI`; `context/` prompt and per-turn state/observation assembly |
+| `tools/` | Define model-visible tool schemas, handlers, orchestration, feedback and resource requirements (`gripper`, `scene`, `episode`) |
 | `runtime/` | Schedule tool work, enforce resource exclusion and manage episode stop control |
 | `envs/` | Adapt native simulation benchmarks (`libero`, `libero_pro`, `calvin`, `custom`) and compose shared tool modules; `protocol/` the environment HTTP v4 contract and client, `docker/` container setup and start |
 | `embody/` | Robot targets, uniform System 0 runtime (`runtime/`), sim/hardware drivers and kinematics |
 | `servers/` | Optional user-run perception (SAM3) and session verification services |
-| `records/` | Run artifacts, telemetry and shared events (`trajectory.jsonl`) |
-| `apps/workbench/` | CLI utilities for `models`, `images`, `benchmarks`, and `robots` |
+| `records/` | Run artifacts, logging and direct JSONL trajectory events (`trajectory.jsonl`) |
+| `apps/workbench/` | CLI utilities for `images`, `benchmarks`, and `robots` |
 | `resources/` | Package robot-facing runtime prompts |
 
 - To add or reproduce a method, write a recipe over the three ways of acting with
@@ -49,7 +49,7 @@ families are examples of this architecture, not a closed list of allowed tools.
 - Reuse compatible observation contracts and scene tools. Extend them or add
   a tool family for a different agent capability; native sensor setup belongs
   in the adapter. Expose only capabilities the selected environment supports.
-- Keep the agent loop in `agent/`, model connections in `agent/models/` presets,
+- Keep the agent loop in `agent/loop.py`, OpenAI-compatible model connections in `agent/client.py`,
   and scheduling in `runtime/`. Rendering and logging consume
   shared state/events; they do not implement robot control.
 - Keep native dependencies at service/startup boundaries so CLI help and offline

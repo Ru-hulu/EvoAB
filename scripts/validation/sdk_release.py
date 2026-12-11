@@ -63,7 +63,7 @@ assert not any(name in sys.modules for name in ('mujoco', 'torch', 'scipy'))
 root = Path(evoab.__file__).parent
 assert callable(get_prompt_builder('libero'))
 for resource in ('envs/libero/container.toml', 'envs/calvin/container.toml', 'envs/libero_pro/container.toml',
-                 'resources/prompts/runtime/clean.md', 'resources/prompts/runtime/common.md'):
+                 'resources/prompts/runtime/common.md'):
     assert (root / resource).is_file(), resource
 session = Session(SessionConfig(benchmark='libero_pro',
     env_url='http://127.0.0.1:18760'))
@@ -78,13 +78,13 @@ else:
     raise AssertionError('A model-service setup was accepted')
 assert not any(name in sys.modules for name in ("mujoco", "jax", "torch", "scipy"))
 resolved = SessionConfig(benchmark='libero_pro', env_url='http://127.0.0.1:18760', max_turns=25).resolve()
-assert resolved.max_turns == 25 and resolved.tool_style == 'full'
-clean = SessionConfig(benchmark='libero_pro', env_url='http://127.0.0.1:18760', tool_style='compact').resolve()
-assert clean.tool_style == 'compact'
+assert resolved.max_turns == 25
 for removed in ('evoab.recipe', 'evoab.methods', 'evoab.agent.act', 'evoab.agent.team',
-                'evoab.agent.memory', 'evoab.servers.mcp', 'evoab.servers.actor',
-                'evoab.tools.hybrid', 'evoab.tools.observation', 'evoab.apps.studio', 'evoab.apps.web',
-                'evoab.envs.observation', 'evoab.apps.workbench.trace', 'evoab.apps.workbench.service'):
+                'evoab.agent.memory', 'evoab.agent.models', 'evoab.servers.mcp', 'evoab.servers.actor',
+                'evoab.tools.hybrid', 'evoab.tools.observation', 'evoab.tools.user', 'evoab.tools.clean',
+                'evoab.apps.studio', 'evoab.apps.web', 'evoab.envs.observation',
+                'evoab.records.telemetry', 'evoab.runtime.views',
+                'evoab.apps.workbench.trace', 'evoab.apps.workbench.service'):
     assert find_spec(removed) is None, removed
 for name in ('robodojo', 'robotwin', 'libero_plus', 'metaworld'):
     assert find_spec(f'evoab.envs.{name}') is None, name

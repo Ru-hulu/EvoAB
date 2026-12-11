@@ -77,8 +77,6 @@ class PromptContext:
     task: str
     episode: Any | None = None
     session_dir: Path | None = None
-    # "compact" is the minimal baseline presentation.
-    style: str = "full"
     # The first user message already carries a calibrated RGB observation.
     initial_observation: bool = False
     tool_return_mode: str = "immediate"
@@ -106,22 +104,18 @@ def assemble_prompt(
 ) -> Prompt:
     """Append enabled runtime guidance, then persist the complete agent input."""
     prompts = get_prompts_dir()
-    compact = context.style == "compact"
-    prompt = _append_resource(base, prompts / "runtime" / ("clean.md" if compact else "common.md"))
+    prompt = _append_resource(base, prompts / "runtime" / "common.md")
     if context.tool_return_mode not in {"immediate", "background"}:
         raise ValueError(f"Invalid tool return mode: {context.tool_return_mode}")
     if context.resource_scheduling not in {"per-resource", "global-serial"}:
         raise ValueError(f"Invalid resource scheduling: {context.resource_scheduling}")
     prompt = _append_resource(prompt, prompts / "runtime" / "process_control.md")
-    calls = ("tool_calling.md", "batch.md", f"resource_{context.resource_scheduling}.md",
-             "return_immediate.md")
-    resources = ("tool_calling.md", "return_immediate.md") if compact else calls
-    for name in resources:
+    for name in ("tool_calling.md", "batch.md", f"resource_{context.resource_scheduling}.md", "return_immediate.md"):
         prompt = _append_resource(prompt, prompts / "runtime" / name)
     for name in context.tool_prompt_resources:
         prompt = _append_resource(prompt, prompts / "runtime" / name)
         prompt = _append_integration_resource(prompt, context.integration_name, name)
-    if context.session_dir is not None and not compact:
+    if context.session_dir is not None:
         path = prompts / "runtime" / "storage_access.md"
         prompt = prompt.append(
             system=_render(path, {
@@ -130,7 +124,6 @@ def assemble_prompt(
             }),
             source=str(path),
         )
-    if context.session_dir is not None:
         (context.session_dir / "effective_prompt.md").write_text(
             prompt.flatten(), encoding="utf-8",
         )
@@ -211,13 +204,8 @@ def _default_prompt(context: PromptContext) -> Prompt:
         system=(
             f"You are an embodied agent interacting with a prepared environment through the {context.integration_name!r} integration. "
             "Use the registered tools to complete the instruction and verify effects with current observations. "
-            + (
-                "Do not inspect simulator internals or service implementation sources. "
-                "Use your own scripts to call the registered robot API."
-                if "code" in context.act else
-                "Do not inspect source code, scripts, processes, servers, or simulator internals. "
-                "Do not use shell/exec or bypass the registered tools."
-            )
+            "Do not inspect source code, scripts, processes, servers, or simulator internals. "
+            "Do not use shell/exec or bypass the registered tools."
         ),
         user=context.task,
     )

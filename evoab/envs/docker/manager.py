@@ -124,7 +124,7 @@ def evaluator_entry():
     """Private process entry: resolved settings travel through stdin, never argv or disk."""
     from argparse import Namespace
     from evoab.session import run
-    from evoab.records.telemetry.logging import configure_logging
+    from evoab.records.logging import configure_logging
     args = Namespace(**json.load(sys.stdin))
     configure_logging(args.log_level)
     run(args)

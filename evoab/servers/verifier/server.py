@@ -63,7 +63,7 @@ def _read_trajectory(path: Path, root: Path, *, include_actions: bool) -> tuple[
     return events, samples, actions
 
 
-def process_job(job: VerificationJob, root: Path, *, model_preset: str | None = None,
+def process_job(job: VerificationJob, root: Path, *, model: str | None = None,
                 max_camera_groups: int = 4, images_per_request: int = 12) -> Completion:
     trajectory = _shared_file(job.trajectory_path, root)
     expected = VerificationJob.for_session(trajectory.parent, job.request_id)
@@ -82,14 +82,14 @@ def process_job(job: VerificationJob, root: Path, *, model_preset: str | None = 
         return Completion(request_id=job.request_id, status="completed")
     if verification.get("status") != "pending":
         raise ValueError("Session result is not waiting for verification")
-    events, samples, actions = _read_trajectory(trajectory, root, include_actions=bool(model_preset))
+    events, samples, actions = _read_trajectory(trajectory, root, include_actions=bool(model))
     identity = result.get("episode_identity") or {}
     environment = identity.get("environment") or {}
     if environment.get("cameras") and environment.get("metadata", {}).get("image_recording_stride") and not samples:
         raise ValueError("Missing sample entries for a simulation with image recording enabled")
-    if model_preset:
+    if model:
         from .model import evaluate
-        verdict = evaluate(model_preset, result, run.native_outcome, actions, samples,
+        verdict = evaluate(model, result, run.native_outcome, actions, samples,
                            max_camera_groups, images_per_request, native_event_seq=run.native_event_seq,
                            run_dir=trajectory.parent)
     else:
@@ -97,10 +97,6 @@ def process_job(job: VerificationJob, root: Path, *, model_preset: str | None = 
                    "evidence": [{"event_seq": s["event_seq"], "snapshot_ref": s["snapshot_ref"]} for s in samples],
                    "failure_reason": "Stub verifier did not evaluate task completion.",
                    "lesson": "Stub response. Task analysis is pending implementation."}
-    if model_preset:
-        from evoab.records.artifacts.usage import pending_verifier_calls
-        if pending := pending_verifier_calls(trajectory.parent):
-            verdict["pending_call_ids"] = pending
     append_verification(trajectory, {
         **verdict, "request_id": request_id, "status": "completed",
         "events_read": events, "samples_read": len(samples),
@@ -108,11 +104,11 @@ def process_job(job: VerificationJob, root: Path, *, model_preset: str | None = 
     return Completion(request_id=job.request_id, status="completed")
 
 
-def build_app(runs_root: Path, *, model_preset: str | None = None, max_camera_groups: int = 4, images_per_request: int = 12):
+def build_app(runs_root: Path, *, model: str | None = None, max_camera_groups: int = 4, images_per_request: int = 12):
     if min(max_camera_groups, images_per_request) < 1:
         raise ValueError("Per-request limits for camera groups and images must be positive")
     root = runs_root.expanduser().resolve()
-    worker = BatchWorker(lambda jobs: [process_job(job, root, model_preset=model_preset,
+    worker = BatchWorker(lambda jobs: [process_job(job, root, model=model,
                                                    max_camera_groups=max_camera_groups, images_per_request=images_per_request) for job in jobs],
                          max_batch_size=1, max_wait_ms=0, max_queue_size=32, name="verifier")
     router = APIRouter()
@@ -135,11 +131,11 @@ def main() -> None:
                         help="Shared root of session and environment artifacts (default: $EVOAB_RUNS_ROOT or ~/evoab-runs)")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18780)
-    parser.add_argument("--model-preset", help="EvoAB preset for a model API that accepts text and images")
+    parser.add_argument("--model", help="OpenAI-compatible model ID that accepts text and images")
     parser.add_argument("--max-camera-groups", type=int, default=4, help="Maximum recorded camera groups per API request")
     parser.add_argument("--images-per-request", type=int, default=12, help="Maximum camera images per API request")
     args = parser.parse_args()
-    app = build_app(args.runs_root, model_preset=args.model_preset, max_camera_groups=args.max_camera_groups,
+    app = build_app(args.runs_root, model=args.model, max_camera_groups=args.max_camera_groups,
                     images_per_request=args.images_per_request)
     serve(app, host=args.host, port=args.port)
 

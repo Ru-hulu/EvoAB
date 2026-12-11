@@ -13,8 +13,8 @@ from .contracts import PerceptionInfo, PointQuery, SegmentRequest, SegmentRespon
 class PerceptionClient:
     """One segmentation client for every conforming perception backend."""
 
-    def __init__(self, endpoint: str, *, timeout_s: float = 450, tracer=None):
-        self._http = HttpTransport(endpoint, timeout_s=timeout_s, tracer=tracer)
+    def __init__(self, endpoint: str, *, timeout_s: float = 450):
+        self._http = HttpTransport(endpoint, timeout_s=timeout_s)
 
     def info(self) -> PerceptionInfo:
         payload = self._http.get_json("/info")

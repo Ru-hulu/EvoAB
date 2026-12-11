@@ -1,4 +1,4 @@
-"""Run records: artifacts, telemetry and events."""
+"""Run records: artifacts, logging and trajectory events."""
 
 import os
 from collections.abc import Mapping

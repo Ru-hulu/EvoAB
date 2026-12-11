@@ -10,9 +10,8 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 
 from evoab.agent.calls import encode_model_image
-from evoab.agent.models.catalog import ModelClient
+from evoab.agent.client import OpenAIClient
 from evoab.envs.protocol.snapshots import image_media_type_for_path
-from evoab.records.artifacts.usage import llm_call_scope
 from evoab.servers.errors import ServiceError
 
 
@@ -147,9 +146,10 @@ def _image_batches(samples: list, max_groups: int, max_images: int) -> list[list
     return batches
 
 
-def evaluate(preset: str, run: dict, native: dict, actions: list, samples: list,
+def evaluate(model: str, run: dict, native: dict, actions: list, samples: list,
              max_camera_groups: int, images_per_request: int, *, native_event_seq: int,
              run_dir: Path | None = None) -> dict:
+    del run_dir
     native_success = native.get("task_success")
     native_ref = {"event_seq": native_event_seq, "field": "outcome.task_success"}
     independent = native_success is None
@@ -181,8 +181,8 @@ def evaluate(preset: str, run: dict, native: dict, actions: list, samples: list,
     final_prompt = INDEPENDENT_PROMPT if independent else PROMPT
     verdict_schema = IndependentVerdict if independent else Verdict
     try:
-        with closing(ModelClient(preset)) as client:
-            model = client.model
+        with closing(OpenAIClient(model, verifier=True)) as client:
+            resolved_model = client.model
             for index, batch in enumerate(batches):
                 final = index == len(batches) - 1
                 allowed = action_ids.union(notes.evidence if notes else ())
@@ -198,9 +198,8 @@ def evaluate(preset: str, run: dict, native: dict, actions: list, samples: list,
                     encoded = base64.b64encode(data).decode("ascii")
                     content.extend([{"type": "text", "text": json.dumps(label)},
                                     {"type": "image_url", "image_url": {"url": f"data:{media_type};base64,{encoded}"}}])
-                with llm_call_scope(run_dir, role="verifier", phase="verifier", preset=preset):
-                    reply = client.complete([{"role": "system", "content": final_prompt if final else NOTES_PROMPT},
-                                             {"role": "user", "content": content}])
+                reply = client.complete([{"role": "system", "content": final_prompt if final else NOTES_PROMPT},
+                                         {"role": "user", "content": content}])
                 total_latency_s += float(getattr(reply, "latency_s", 0.0) or 0.0)
                 if reply.error:
                     raise ValueError("Model reported an inference error")
@@ -222,6 +221,6 @@ def evaluate(preset: str, run: dict, native: dict, actions: list, samples: list,
         raise ServiceError("verification_model_failed", f"Could not obtain a valid verdict: {exc}", status=502) from exc
     return {**verdict.model_dump(), "evidence": cited, "backend": "vlm",
             "verdict_source": "vlm" if independent else "native",
-            "preset": preset, "model": model,
+            "model": resolved_model,
             "images_reviewed": sum(map(len, batches)), "image_batches": sum(bool(batch) for batch in batches),
             "latency_s": round(total_latency_s, 3)}

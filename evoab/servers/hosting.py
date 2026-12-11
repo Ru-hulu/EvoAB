@@ -12,14 +12,12 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
-from evoab.records.telemetry import NullTracer, TraceContext
-
 from .errors import ServiceError
 
 
 class _RequestBoundary:
-    def __init__(self, app, *, max_request_bytes, tracer):
-        self.app, self.limit, self.tracer = app, max_request_bytes, tracer
+    def __init__(self, app, *, max_request_bytes):
+        self.app, self.limit = app, max_request_bytes
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -50,22 +48,13 @@ class _RequestBoundary:
                 return {"type": "http.request", "body": bytes(body), "more_body": False}
             return await receive()
 
-        trace = None
-        parts = headers.get(b"traceparent", b"").decode("ascii", errors="ignore").split("-")
-        if len(parts) == 4 and len(parts[1]) == 32 and len(parts[2]) == 16:
-            try:
-                if int(parts[1], 16) and int(parts[2], 16):
-                    trace = TraceContext(trace_id=parts[1], span_id=parts[2])
-            except ValueError:
-                pass
-        with self.tracer.use_context(trace), self.tracer.span("rpc.server", method=scope["method"], path=scope["path"]):
-            await self.app(scope, replay, send)
+        await self.app(scope, replay, send)
 
     async def _too_large(self, scope, receive, send):
         await JSONResponse({"error": {"code": "request_too_large", "message": "Request body exceeds service limit"}}, 413)(scope, receive, send)
 
 
-def create_app(router, *, on_close=None, max_request_bytes=128 * 1024 * 1024, tracer=None):
+def create_app(router, *, on_close=None, max_request_bytes=128 * 1024 * 1024):
     @asynccontextmanager
     async def lifespan(_app):
         try:
@@ -85,7 +74,7 @@ def create_app(router, *, on_close=None, max_request_bytes=128 * 1024 * 1024, tr
     async def service_error(_request: Request, error: ServiceError):
         return JSONResponse(error.payload(), status_code=error.status)
 
-    app.add_middleware(_RequestBoundary, max_request_bytes=max_request_bytes, tracer=tracer or NullTracer())
+    app.add_middleware(_RequestBoundary, max_request_bytes=max_request_bytes)
     return app
 
 

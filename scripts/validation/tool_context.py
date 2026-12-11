@@ -10,14 +10,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 import httpx
-from nanobot.config.schema import Config
-from nanobot.providers.base import LLMProvider
-from nanobot.providers.openai_compat_provider import OpenAICompatProvider
 from openai import AsyncOpenAI
 
 from episode_stop import EpisodeWire, FINISH, MOVE
 from tool_composition import config
 from evoab import AgentConfig, Session
+from evoab.agent.client import OpenAIClient
 from evoab.agent.context.tool_turn import (
     format_robot_state_snapshot,
     latest_located_objects,
@@ -29,16 +27,27 @@ from evoab.tools.scene.provider import tool_specs
 
 
 def tool_response(*calls):
-    items = [{"type": "function_call", "id": f"fc_{key}", "call_id": key,
-              "name": name, "arguments": json.dumps(args), "status": "completed"}
-             for key, (name, args) in calls]
-    events = [{"type": "response.output_item.done", "output_index": i, "item": item}
-              for i, item in enumerate(items)]
-    events.append({"type": "response.completed", "response": {
-        "id": f"resp_{calls[0][0]}", "status": "completed", "output": items,
-        "usage": {"input_tokens": 100, "output_tokens": 10, "total_tokens": 110}}})
-    return httpx.Response(200, headers={"content-type": "text/event-stream"},
-                          content="".join(f"data: {json.dumps(event)}\n\n" for event in events))
+    tool_calls = [
+        {
+            "id": key,
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args)},
+        }
+        for key, (name, args) in calls
+    ]
+    payload = {
+        "id": f"chatcmpl_{calls[0][0]}",
+        "object": "chat.completion",
+        "created": 1700000000,
+        "model": "fixture",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": None, "tool_calls": tool_calls},
+            "finish_reason": "tool_calls",
+        }],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110},
+    }
+    return httpx.Response(200, json=payload)
 
 
 class ToolContextTests(unittest.TestCase):
@@ -352,17 +361,14 @@ class ToolContextTests(unittest.TestCase):
         self.assertEqual(objs_guarded["mint green scissors"]["state_version"], 12)
         self.assertEqual(objs_guarded["mint green scissors"]["position_m"], [0.394, -0.021, 0.875])
 
-    def test_compact_result_view_and_mixed_get_robot_status_anti_rollback(self):
+    def test_mixed_get_robot_status_anti_rollback(self):
         from types import SimpleNamespace
         from evoab.envs.protocol.contracts import EnvironmentState, StateMeasurement
-        from evoab.tools.clean import result_view
         from evoab.tools.scene.provider import SceneTools
         from tool_composition import Environment
 
         raw_v5 = {
             "call_ok": True, "state_version": 5, "image_state_version": 5, "captured_at": 10.0,
-            "observation_path": "/tmp/obs5.json",
-            "camera_calibration": {"front": {"image_size": {"width_px": 64, "height_px": 64}, "image_path": "/tmp/f5.png"}},
             "state": {
                 "arms": {"right": {
                     "control_pose": {"position": [0.35, -0.05, 0.85], "quaternion": [1.0, 0.0, 0.0, 0.0]},
@@ -374,8 +380,6 @@ class ToolContextTests(unittest.TestCase):
         }
         raw_v0 = {
             "call_ok": True, "state_version": 0, "image_state_version": 0, "captured_at": 1.0,
-            "observation_path": "/tmp/obs0.json",
-            "camera_calibration": {"front": {"image_size": {"width_px": 64, "height_px": 64}, "image_path": "/tmp/f0.png"}},
             "state": {
                 "arms": {"right": {
                     "control_pose": {"position": [0.0, 0.0, 0.0], "quaternion": [1.0, 0.0, 0.0, 0.0]},
@@ -385,11 +389,10 @@ class ToolContextTests(unittest.TestCase):
                 "native_steps": 0, "state_version": 0,
             },
         }
-        compact_v5, compact_v0 = result_view(raw_v5), result_view(raw_v0)
         rs = latest_robot_state(
             [
-                {"role": "tool", "tool_call_id": "m5", "name": "move", "content": json.dumps(compact_v5)},
-                {"role": "tool", "tool_call_id": "v0", "name": "view_env_state", "content": json.dumps(compact_v0)},
+                {"role": "tool", "tool_call_id": "m5", "name": "move", "content": json.dumps(raw_v5)},
+                {"role": "tool", "tool_call_id": "v0", "name": "view_env_state", "content": json.dumps(raw_v0)},
             ],
             arm_control_frames={"right": "base_link"},
         )
@@ -399,7 +402,7 @@ class ToolContextTests(unittest.TestCase):
         self.assertEqual(state["state_version"], 5)
         self.assertEqual(state["arms"]["right"]["control_frame"], "base_link")
         self.assertEqual(state["arms"]["right"]["pose"]["position_m"], [0.35, -0.05, 0.85])
-        self.assertEqual(state["arms"]["right"]["pose"]["rpy_rad"], [0.0, 0.0, 0.0])
+        self.assertEqual(state["arms"]["right"]["pose"]["quaternion_wxyz"], [1.0, 0.0, 0.0, 0.0])
         self.assertEqual(state["arms"]["right"]["gripper"]["opening_m"], 0.052)
 
         fixture = Environment("libero")
@@ -520,12 +523,7 @@ class ToolContextTests(unittest.TestCase):
     def test_wire_maintained_slots_persist_across_multiple_compacted_turns(self):
         import io
         import numpy as np
-        from PIL import Image
 
-        cfg = Config.model_validate({
-            "providers": {"wire": {"api_key": "fixture", "api_base": "http://fixture.invalid/v1",
-                                   "api": {"supported_apis": ["responses"], "preferred_api": "responses"}}},
-            "model_presets": {"fixture": {"model": "fixture", "provider": "wire", "max_tokens": 512}}})
         replies = iter((
             tool_response(("cap0", ("capture_scene", {}))),
             tool_response(("loc_a", ("locate", {"method": "pixels", "snapshot_id": "0", "camera": "front",
@@ -539,6 +537,7 @@ class ToolContextTests(unittest.TestCase):
         sent = []
 
         async def respond(request):
+            self.assertEqual(request.url.path, "/v1/chat/completions")
             sent.append(json.loads(request.content))
             return next(replies)
 
@@ -566,14 +565,10 @@ class ToolContextTests(unittest.TestCase):
 
             sdk = AsyncOpenAI(api_key="fixture", base_url="http://fixture.invalid/v1", max_retries=0,
                               http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)))
-            stack.callback(lambda: asyncio.run(sdk.close()))
             stack.enter_context(patch.object(EnvironmentClient, "_request", side_effect=wire_request))
-            stack.enter_context(patch("evoab.agent.models.catalog.presets", return_value=[{"name": "fixture"}]))
-            stack.enter_context(patch("evoab.agent.models.catalog.load_config", return_value=cfg))
-            stack.enter_context(patch("nanobot.llm_usage.service.record_llm_call"))
-            stack.enter_context(patch.object(OpenAICompatProvider, "_ensure_client", return_value=sdk))
-            stack.enter_context(patch.object(LLMProvider, "_CHAT_RETRY_DELAYS", (0,)))
-            session = Session(config(agent=AgentConfig(model="fixture"), output_dir=root, telemetry="off"))
+            stack.enter_context(patch.object(OpenAIClient, "_ensure_sdk", return_value=sdk))
+            session = Session(config(agent=AgentConfig(model="fixture", base_url="http://fixture.invalid/v1", api_key="fixture"),
+                                     output_dir=root))
             stack.callback(session.close)
             run = session.start().run_agent()
             self.assertEqual(run.record["stop_reason"], "completion_claimed")
@@ -581,7 +576,7 @@ class ToolContextTests(unittest.TestCase):
 
             def maintained_slots(body):
                 found = []
-                for item in body["input"]:
+                for item in body["messages"]:
                     content = item.get("content")
                     blocks = [content] if isinstance(content, str) else [
                         b.get("text") for b in content if isinstance(b, dict)
@@ -606,18 +601,18 @@ class ToolContextTests(unittest.TestCase):
             self.assertEqual(final_slot["located_objects"]["object a"]["position_m"], [-0.01, -0.01, 0.5])
 
     def test_wire_retry_multi_tool_images_and_replay(self):
-        cfg = Config.model_validate({
-            "providers": {"wire": {"api_key": "fixture", "api_base": "http://fixture.invalid/v1",
-                                   "api": {"supported_apis": ["responses"], "preferred_api": "responses"}}},
-            "model_presets": {"fixture": {"model": "fixture", "provider": "wire", "max_tokens": 512}}})
         capture = ("capture_scene", {})
-        replies = iter((tool_response(("first", MOVE)), httpx.ReadTimeout("fixture timeout"),
-                        tool_response(("left", capture), ("right", capture)),
-                        tool_response(("bad", ("move", {"max_steps": "invalid"}))), tool_response(("end", FINISH))))
+        replies = iter((
+            tool_response(("first", MOVE)),
+            httpx.ReadTimeout("fixture timeout"),
+            tool_response(("left", capture), ("right", capture)),
+            tool_response(("bad", ("move", {"max_steps": "invalid"}))),
+            tool_response(("end", FINISH)),
+        ))
         sent = []
 
         async def respond(request):
-            self.assertEqual(request.url.path, "/v1/responses")
+            self.assertEqual(request.url.path, "/v1/chat/completions")
             sent.append(json.loads(request.content))
             reply = next(replies)
             if isinstance(reply, Exception):
@@ -628,16 +623,12 @@ class ToolContextTests(unittest.TestCase):
             root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
             wire = EpisodeWire()
             stack.callback(wire.artifacts.close)
-            sdk = AsyncOpenAI(api_key="fixture", base_url="http://fixture.invalid/v1", max_retries=0,
+            sdk = AsyncOpenAI(api_key="fixture", base_url="http://fixture.invalid/v1", max_retries=1,
                               http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)))
-            stack.callback(lambda: asyncio.run(sdk.close()))
             stack.enter_context(patch.object(EnvironmentClient, "_request", side_effect=wire.request))
-            stack.enter_context(patch("evoab.agent.models.catalog.presets", return_value=[{"name": "fixture"}]))
-            stack.enter_context(patch("evoab.agent.models.catalog.load_config", return_value=cfg))
-            stack.enter_context(patch("nanobot.llm_usage.service.record_llm_call"))
-            stack.enter_context(patch.object(OpenAICompatProvider, "_ensure_client", return_value=sdk))
-            stack.enter_context(patch.object(LLMProvider, "_CHAT_RETRY_DELAYS", (0,)))
-            session = Session(config(agent=AgentConfig(model="fixture"), output_dir=root, telemetry="off"))
+            stack.enter_context(patch.object(OpenAIClient, "_ensure_sdk", return_value=sdk))
+            session = Session(config(agent=AgentConfig(model="fixture", base_url="http://fixture.invalid/v1", api_key="fixture"),
+                                     output_dir=root))
             stack.callback(session.close)
             run = session.start().run_agent()
 
@@ -649,7 +640,7 @@ class ToolContextTests(unittest.TestCase):
 
             def robot_states(body):
                 found = []
-                for item in body["input"]:
+                for item in body["messages"]:
                     content = item.get("content")
                     if isinstance(content, str) and content.startswith('{"robot_state":'):
                         found.append(json.loads(content)["robot_state"])
@@ -683,18 +674,22 @@ class ToolContextTests(unittest.TestCase):
             self.assertEqual(robot_states(last), robot_states(batch))
 
             for body, expected_ids in zip(sent, ([], ["first"], ["first"], ["left", "right"], ["bad"]), strict=True):
-                self.assertNotIn("previous_response_id", body)
-                self.assertEqual({k: v for k, v in body.items() if k != "input"},
-                                 {k: v for k, v in first.items() if k != "input"})
-                for item_type in ("function_call", "function_call_output"):
-                    self.assertEqual([i["call_id"] for i in body["input"] if i.get("type") == item_type], expected_ids)
+                assistant_ids = [
+                    tc["id"] for item in body["messages"] if item.get("role") == "assistant"
+                    for tc in (item.get("tool_calls") or [])
+                ]
+                tool_ids = [item["tool_call_id"] for item in body["messages"] if item.get("role") == "tool"]
+                self.assertEqual(assistant_ids, expected_ids)
+                self.assertEqual(tool_ids, expected_ids)
 
             def images(body):
-                return [block for item in body["input"] if isinstance(item.get("content"), list)
-                        for block in item["content"] if block.get("type") == "input_image"]
+                return [block for item in body["messages"] if isinstance(item.get("content"), list)
+                        for block in item["content"] if block.get("type") == "image_url"]
 
-            self.assertEqual(len(images(batch)), len(images(first)) + 2)
-            self.assertEqual(images(last), images(first))
+            # Automatic per-turn current_observation attaches 1 camera view on every turn (capture_scene images suppressed).
+            self.assertEqual(len(images(first)), 1)
+            self.assertEqual(len(images(batch)), 1)
+            self.assertEqual(len(images(last)), 1)
             rows = [json.loads(line) for line in (run.session_dir / "agent/rounds.jsonl").read_text().splitlines()]
             self.assertEqual(len(rows), 4)
             self.assertEqual([c["name"] for row in rows for c in row["tool_calls"]],
@@ -724,7 +719,7 @@ class ToolContextTests(unittest.TestCase):
 
         inbox = ImageInbox()
         inbox.add("capture_scene", [ImageAttachment(rgb_buf.getvalue(), mime_type="image/png", name="head")])
-        drained = asyncio.run(inbox.drain())
+        drained = inbox.drain()
         urls = [b["image_url"]["url"] for b in drained[0]["content"] if b.get("type") == "image_url"]
         self.assertEqual(len(urls), 1)
         self.assertTrue(urls[0].startswith("data:image/jpeg;base64,"))

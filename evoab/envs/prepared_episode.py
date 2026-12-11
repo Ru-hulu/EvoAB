@@ -8,7 +8,7 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from evoab.records.artifacts.run import write_json_atomic
-from evoab.records.events.core import Event, NativeOutcome, ObservationSampled
+from evoab.records.events import Event, NativeOutcome, ObservationSampled
 from evoab.embody import ROBOT_BACKENDS
 from evoab.envs import check_episode_identity
 from evoab.envs.base import EpisodeOutcome
@@ -17,7 +17,7 @@ from evoab.envs.protocol.client import EnvironmentClient, EnvironmentRequestErro
 from evoab.envs.protocol.contracts import (
     ActionReply, CaptureRequest, EnvironmentState, FinishRequest, RequestRejected,
 )
-from evoab.records.telemetry.logging import get_logger
+from evoab.records.logging import get_logger
 from evoab.tools.toolkit import ToolOutput
 from evoab.runtime.episode import EpisodeStopped
 
@@ -220,7 +220,7 @@ class PreparedEpisodeSession:
 
     def start(self):
         args = self.args
-        env = EnvironmentClient(args.env_url, tracer=self.context.tracer, control=self.context.control)
+        env = EnvironmentClient(args.env_url, control=self.context.control)
         try:
             info = env.connect()
             check_episode_identity(info, args.integration, getattr(args, "runtime_profile", None))
@@ -229,9 +229,6 @@ class PreparedEpisodeSession:
                 raise ValueError("The inspected robot episode was replaced; probe the service again")
             if info.lifecycle != "active":
                 raise ValueError(f"Prepared episode is {info.lifecycle}; start a fresh episode")
-            if args.tool_style == "compact" and any(camera.has_depth for camera in info.environment.cameras):
-                raise ValueError("the compact tool style supports calibrated RGB or RGB-only; "
-                                 "start the environment service with depth disabled")
             args._episode_identity = info.model_dump(mode="json")
             args.camera_depth_enabled = {camera.name: camera.has_depth
                                          for camera in info.environment.cameras}

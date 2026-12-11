@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- Replace `nanobot-ai` with a native `openai` SDK tool-calling loop, flatten
+  run records/events/logging, and unify the tool presentation surface:
+  - Replaced `nanobot-ai` (`evoab/agent/models/` presets/catalog/provider
+    wrappers and `evoab models` CLI) with a direct OpenAI-compatible client
+    (`evoab/agent/client.py`) and native tool-calling loop
+    (`evoab/agent/loop.py`) configured via `--model` / `--base-url` /
+    `--temperature` / `--max-tokens` / `--reasoning-effort` and standard
+    `EVOAB_MODEL` / `OPENAI_MODEL`, `EVOAB_BASE_URL` / `OPENAI_BASE_URL`,
+    `EVOAB_API_KEY` / `OPENAI_API_KEY` environment variables.
+  - Updated `evoab/servers/verifier/` to use `OpenAIClient` directly (`--model`
+    replacing `--model-preset`) and removed `scripts/migrate_run_usage.py`.
+  - Removed `evoab/records/telemetry/` (`--telemetry` and OpenTelemetry-like
+    span/sink plumbing), compressed `evoab/records/artifacts/usage.py` to a
+    lightweight token accumulator recorded directly in `run_summary.usage`, and
+    flattened `evoab/records/events/` into a single direct JSONL `EventLog`
+    module (`evoab/records/events.py`) alongside `evoab/records/logging.py`.
+  - Removed `evoab/tools/user.py` (`--tools-file`, `evoab.tool`),
+    `evoab/tools/clean.py` (`--tool-style`, `clean.md`), and
+    `evoab/runtime/views.py`, converging on a single default tool presentation.
+
 - Further prune optional proxy and Studio-leftover workbench layers:
   - Removed `evoab/envs/observation/` (`toolpackage/` proxy, SAM3/FoundationPose
     rendering plugins), `examples/observation/`, `evoab ob-proxy`, and

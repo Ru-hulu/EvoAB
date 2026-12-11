@@ -21,8 +21,7 @@ from evoab.runtime import (
     ToolExecutor,
 )
 from evoab.runtime.scheduler import JobRegistry, ResourceScheduler, ToolExecutionPolicy
-from evoab.records.telemetry import NullTracer
-from evoab.records.telemetry.logging import get_logger
+from evoab.records.logging import get_logger
 from evoab.tools.toolkit import Toolkit, ToolOutput
 
 logger = get_logger("runtime.parallel")
@@ -38,7 +37,6 @@ class ParallelToolExecutor(ToolExecutor):
         *,
         max_parallel: int = 4,
         listeners: Iterable[ToolLifecycleListener] | None = None,
-        tracer=None,
         tool_return_mode: str = "background",
         resource_scheduling: str = "per-resource",
     ) -> None:
@@ -51,7 +49,6 @@ class ParallelToolExecutor(ToolExecutor):
         self._toolkit = toolkit
         self._policies = policies or {}
         self._listeners = tuple(listeners or ())
-        self._tracer = tracer or NullTracer()
         self._queue_lock = threading.Lock()
         self._queue_listeners: list[QueueSnapshotListener] = []
         self._job_calls = {}
@@ -142,7 +139,6 @@ class ParallelToolExecutor(ToolExecutor):
             )
 
         job = self._registry.create(name, arguments, policy.resource_key)
-        parent_context = self._tracer.capture()
         submitted = self._on_submit(policy)
         call_context = copy_context()
         from evoab.runtime.correlation import current_call, current_role, current_role_run
@@ -152,8 +148,8 @@ class ParallelToolExecutor(ToolExecutor):
         try:
             self._scheduler.submit(
                 job,
-                lambda: call_context.run(self._execute_scheduled,
-                    name, arguments, policy, job.job_id, parent_context, submitted,
+                lambda: call_context.run(self._execute_with_events,
+                    name, arguments, policy, job.job_id, submitted,
                 ),
                 concurrency=policy.concurrency,
             )
@@ -208,69 +204,28 @@ class ParallelToolExecutor(ToolExecutor):
             mutates_world=policy.mutates_world,
             job_id=job_id,
         ))
-        def execute() -> ToolOutput:
-            output: ToolOutput | None = None
-            error: Exception | None = None
-            try:
-                from evoab.runtime import execution_context
-                with execution_context(execution_id):
-                    output = self._execute(name, arguments, policy, job_id, context)
-                return output
-            except Exception as exc:
-                error = exc
-                raise
-            finally:
-                self._emit(ToolLifecycleEvent(
-                    phase="finished",
-                    execution_id=execution_id,
-                    tool_name=name,
-                    arguments=dict(arguments),
-                    resource_key=policy.resource_key,
-                    mutates_world=policy.mutates_world,
-                    job_id=job_id,
-                    output=output,
-                    error=f"{type(error).__name__}: {error}" if error else None,
-                ))
-
-        if not self._tracer.enabled:
-            return execute()
-        with self._tracer.span(
-            "tool.execute",
-            tool=name,
-            provider=self._toolkit.get_tool_provider_id(name),
-            resource=policy.resource_key,
-            mode=policy.return_mode,
-            job_id=job_id,
-        ):
-            return execute()
-
-    def _execute_scheduled(
-        self,
-        name: str,
-        arguments: dict[str, Any],
-        policy: ToolExecutionPolicy,
-        job_id: str,
-        parent_context,
-        submitted,
-    ) -> ToolOutput:
-        """Propagate submitter identity explicitly into scheduler threads."""
-        with self._tracer.use_context(parent_context):
-            job = self._registry.get(job_id)
-            if (
-                self._tracer.enabled
-                and job is not None
-                and job.started_mono_ns is not None
-            ):
-                self._tracer.record_duration(
-                    "runtime.queue_wait",
-                    job.started_mono_ns - job.created_mono_ns,
-                    attributes={
-                        "tool": name,
-                        "resource": policy.resource_key,
-                        "job_id": job_id,
-                    },
-                )
-            return self._execute_with_events(name, arguments, policy, job_id, submitted)
+        output: ToolOutput | None = None
+        error: Exception | None = None
+        try:
+            from evoab.runtime import execution_context
+            with execution_context(execution_id):
+                output = self._execute(name, arguments, policy, job_id, context)
+            return output
+        except Exception as exc:
+            error = exc
+            raise
+        finally:
+            self._emit(ToolLifecycleEvent(
+                phase="finished",
+                execution_id=execution_id,
+                tool_name=name,
+                arguments=dict(arguments),
+                resource_key=policy.resource_key,
+                mutates_world=policy.mutates_world,
+                job_id=job_id,
+                output=output,
+                error=f"{type(error).__name__}: {error}" if error else None,
+            ))
 
     def _emit(self, event: ToolLifecycleEvent) -> None:
         self.emit_execution(event.phase, event.execution_id, event.tool_name, event.arguments,

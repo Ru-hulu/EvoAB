@@ -7,7 +7,6 @@ from uuid import uuid4
 from typing import Any
 
 from evoab.runtime import ExecutionResult, ToolExecutor, execution_context
-from evoab.records.telemetry import NullTracer
 from evoab.tools.toolkit import Toolkit
 
 
@@ -18,10 +17,9 @@ class SerialToolExecutor(ToolExecutor):
     this runtime prevents overlap across entire calls.
     """
 
-    def __init__(self, toolkit: Toolkit, *, tracer=None) -> None:
+    def __init__(self, toolkit: Toolkit) -> None:
         self._toolkit = toolkit
         self._lock = threading.RLock()
-        self._tracer = tracer or NullTracer()
 
     def get_tool_schemas(self) -> list[dict[str, Any]]:
         return self._toolkit.get_tool_schemas()
@@ -36,12 +34,7 @@ class SerialToolExecutor(ToolExecutor):
             output = None
             error = None
             try:
-                if not self._tracer.enabled:
-                    output = self._toolkit.execute_tool(name, arguments)
-                else:
-                    with self._tracer.span("tool.execute", tool=name,
-                            provider=self._toolkit.get_tool_provider_id(name), mode="immediate"):
-                        output = self._toolkit.execute_tool(name, arguments)
+                output = self._toolkit.execute_tool(name, arguments)
                 return ExecutionResult.completed(output)
             except Exception as exc:
                 error = str(exc)

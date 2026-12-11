@@ -374,8 +374,9 @@ def suite_overview(integration: str, tasks: list[dict[str, Any]]) -> list[dict[s
 
 
 def system_check() -> dict[str, Any]:
-    """Check local Docker, GPU containers, disk space, model presets and build network."""
-    from evoab.agent.models import catalog
+    """Check local Docker, GPU containers, disk space, OpenAI runtime and build network."""
+    import importlib.util
+    import os
     from evoab.envs.docker.network import resolve_build_network
 
     checks = []
@@ -398,13 +399,18 @@ def system_check() -> dict[str, Any]:
         "Install nvidia-container-toolkit, run sudo nvidia-ctk runtime configure --runtime=docker, restart Docker.")
     free = shutil.disk_usage(Path.home()).free / 2**30
     add("disk", free >= 120, f"{free:.0f} GiB free", "Free at least 120 GiB (images and assets).")
-    try:
-        presets = catalog.presets()
-    except RuntimeError as error:
-        presets = []
-        add("agent_runtime", False, str(error), "pip install 'evoab[agent]'")
-    add("model_presets", presets, f"{len(presets)} model presets",
-        "Add a provider and preset with `evoab models add-provider` and `evoab models add-preset`.")
+    has_openai = importlib.util.find_spec("openai") is not None
+    add("agent_runtime", has_openai, "openai SDK installed" if has_openai else "openai SDK not installed",
+        "pip install 'evoab[agent]'")
+    has_endpoint = bool(
+        os.environ.get("EVOAB_API_KEY")
+        or os.environ.get("OPENAI_API_KEY")
+        or os.environ.get("EVOAB_BASE_URL")
+        or os.environ.get("OPENAI_BASE_URL")
+    )
+    add("model_credentials", has_endpoint,
+        "API key or base URL configured" if has_endpoint else "no OPENAI_API_KEY / EVOAB_BASE_URL set",
+        "Set OPENAI_API_KEY (or EVOAB_API_KEY / EVOAB_BASE_URL) in the environment.")
     try:
         network = resolve_build_network()
         add("network", True, network.label)
