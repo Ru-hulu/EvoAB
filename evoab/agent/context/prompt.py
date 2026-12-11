@@ -13,15 +13,62 @@ from evoab.tools.toolkit import ImageAttachment
 #: Evaluation-side episode facts the model must never receive.
 EVALUATION_ONLY = ("max_episode_steps", "remaining_steps")
 
+_ENV_METADATA_MODEL_KEYS = ("workspace_bounds", "motion_parameters", "robot_prompt")
+
 
 def environment_for_model(environment, *, indent: int | None = None) -> str:
-    """The environment description as JSON, without the episode step budget."""
+    """Compact model-facing environment summary without internal service/evaluation metadata."""
     import json
-    data = environment.model_dump(mode="json")
-    data.pop("max_episode_steps", None)
-    for key in EVALUATION_ONLY:
-        data.get("metadata", {}).pop(key, None)
-    return json.dumps(data, ensure_ascii=False, indent=indent)
+    from evoab.tools.presentation import round_physical
+
+    raw = environment.model_dump(mode="json")
+    metadata = raw.get("metadata") or {}
+    opening_models = metadata.get("gripper_opening_models") or {}
+
+    arms = []
+    grasp_descriptions = []
+    for arm in raw.get("arms") or ():
+        entry: dict[str, Any] = {
+            "name": arm["name"],
+            "control_frame": arm["control_frame"],
+        }
+        if arm.get("joint_names"):
+            entry["joint_names"] = arm["joint_names"]
+        model = opening_models.get(arm["name"])
+        if isinstance(model, dict) and "min_opening_m" in model and "max_opening_m" in model:
+            entry["gripper_opening_range_m"] = [model["min_opening_m"], model["max_opening_m"]]
+        desc = arm.get("grasp_site_description")
+        if desc:
+            grasp_descriptions.append(desc)
+            entry["grasp_site_description"] = desc
+        arms.append(entry)
+
+    compact: dict[str, Any] = {"arms": arms}
+    # Avoid repeating identical multi-line grasp-site descriptions across dual arms.
+    if len(arms) > 1 and len(grasp_descriptions) == len(arms) and len(set(grasp_descriptions)) == 1:
+        compact["grasp_site_description"] = grasp_descriptions[0]
+        for entry in arms:
+            entry.pop("grasp_site_description", None)
+
+    cameras = [
+        {
+            "name": cam["name"],
+            "role": cam.get("role"),
+            "has_depth": cam.get("has_depth"),
+            "has_calibration": cam.get("has_calibration"),
+        }
+        for cam in (raw.get("cameras") or ())
+    ]
+    if cameras:
+        compact["cameras"] = cameras
+    if raw.get("control_frequency_hz") is not None:
+        compact["control_frequency_hz"] = raw["control_frequency_hz"]
+    for key in _ENV_METADATA_MODEL_KEYS:
+        value = metadata.get(key)
+        if value is not None and value != "":
+            compact[key] = value.strip() if isinstance(value, str) else value
+
+    return json.dumps(round_physical(compact), ensure_ascii=False, indent=indent)
 
 
 def without_evaluation_facts(state: dict[str, Any]) -> dict[str, Any]:
@@ -102,28 +149,17 @@ def assemble_prompt(
     base: Prompt,
     context: PromptContext,
 ) -> Prompt:
-    """Append enabled runtime guidance, then persist the complete agent input."""
+    """Append concise runtime guidance, then persist the complete agent input."""
     prompts = get_prompts_dir()
-    prompt = _append_resource(base, prompts / "runtime" / "common.md")
     if context.tool_return_mode not in {"immediate", "background"}:
         raise ValueError(f"Invalid tool return mode: {context.tool_return_mode}")
     if context.resource_scheduling not in {"per-resource", "global-serial"}:
         raise ValueError(f"Invalid resource scheduling: {context.resource_scheduling}")
-    prompt = _append_resource(prompt, prompts / "runtime" / "process_control.md")
-    for name in ("tool_calling.md", "batch.md", f"resource_{context.resource_scheduling}.md", "return_immediate.md"):
-        prompt = _append_resource(prompt, prompts / "runtime" / name)
+    prompt = _append_resource(base, prompts / "runtime" / "common.md")
     for name in context.tool_prompt_resources:
         prompt = _append_resource(prompt, prompts / "runtime" / name)
         prompt = _append_integration_resource(prompt, context.integration_name, name)
     if context.session_dir is not None:
-        path = prompts / "runtime" / "storage_access.md"
-        prompt = prompt.append(
-            system=_render(path, {
-                "images_dir": str(context.session_dir / "images"),
-                "scratch_dir": str(context.session_dir / "scratch"),
-            }),
-            source=str(path),
-        )
         (context.session_dir / "effective_prompt.md").write_text(
             prompt.flatten(), encoding="utf-8",
         )

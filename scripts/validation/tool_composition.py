@@ -162,7 +162,7 @@ class CompositionChecks(unittest.TestCase):
     def test_read_only_episode_omits_motion_and_its_prompt(self):
         with assembled(config(), self.directory, read_only=True) as (assembly, _):
             self.assertFalse({"move", "set_gripper", "grasp", "release", "hold"} & surface(assembly))
-            self.assertNotIn("Gripper operation labels", assembly.build_prompt("Observe").flatten())
+            self.assertNotIn("Motion & gripper notes", assembly.build_prompt("Observe").flatten())
         from evoab.envs.composition import validate_modules
         spec = load_integration("libero").get_integration_spec()
         with self.assertRaisesRegex(ValueError, "Duplicate tool module"):

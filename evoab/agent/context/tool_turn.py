@@ -324,21 +324,33 @@ def _normalize_target_key(name: Any) -> str | None:
     return normalized or None
 
 
+MAX_LOCATED_OBJECTS = 12
+
+
+def _z_range(geometry: Mapping[str, Any]) -> list[float] | None:
+    z_pct = geometry.get("z_percentiles")
+    if isinstance(z_pct, Mapping) and z_pct.get("low") is not None and z_pct.get("high") is not None:
+        return [z_pct["low"], z_pct["high"]]
+    bounds = geometry.get("bounds_xyz")
+    if isinstance(bounds, Mapping):
+        low, high = bounds.get("low"), bounds.get("high")
+        if isinstance(low, list) and isinstance(high, list) and len(low) == 3 and len(high) == 3:
+            return [low[2], high[2]]
+    return None
+
+
 def _extract_locate_entries(payload: Mapping[str, Any]) -> list[tuple[str, int | None, dict[str, Any]]]:
-    """Normalize a successful locate payload into zero or more maintained located_objects entries."""
+    """Normalize a successful locate payload into compact maintained located_objects entries."""
     method = payload.get("method")
     if method not in ("pixels", "segment", "triangulate"):
         return []
     raw_version = payload.get("state_version")
     state_version = raw_version if isinstance(raw_version, int) and not isinstance(raw_version, bool) else None
-    snapshot_id = payload.get("snapshot_id")
-    base: dict[str, Any] = {"method": method}
+    base: dict[str, Any] = {}
     if isinstance(payload.get("camera"), str) and payload["camera"]:
         base["camera"] = payload["camera"]
     if state_version is not None:
         base["state_version"] = state_version
-    if isinstance(snapshot_id, str) and snapshot_id:
-        base["snapshot_id"] = snapshot_id
 
     if method == "pixels" and isinstance(payload.get("targets"), list):
         entries: list[tuple[str, int | None, dict[str, Any]]] = []
@@ -353,13 +365,9 @@ def _extract_locate_entries(payload: Mapping[str, Any]) -> list[tuple[str, int |
             median = geometry.get("median_xyz")
             if not isinstance(valid_count, int) or valid_count <= 0 or median is None:
                 continue
-            entry: dict[str, Any] = {"frame": "world", **base, "position_m": median}
-            if isinstance(geometry.get("bounds_xyz"), Mapping):
-                entry["bounds_m"] = dict(geometry["bounds_xyz"])
-            if isinstance(geometry.get("z_percentiles"), Mapping):
-                entry["z_m"] = dict(geometry["z_percentiles"])
-            if isinstance(geometry.get("points_xyz"), list) and geometry["points_xyz"]:
-                entry["points_m"] = geometry["points_xyz"]
+            entry: dict[str, Any] = {**base, "position_m": median}
+            if (z_rng := _z_range(geometry)) is not None:
+                entry["z_range_m"] = z_rng
             entries.append((key, state_version, entry))
         return entries
 
@@ -375,13 +383,9 @@ def _extract_locate_entries(payload: Mapping[str, Any]) -> list[tuple[str, int |
         median = geometry.get("median_xyz")
         if not isinstance(valid_count, int) or valid_count <= 0 or median is None:
             return []
-        entry = {"frame": "world", **base, "position_m": median}
-        if isinstance(geometry.get("bounds_xyz"), Mapping):
-            entry["bounds_m"] = dict(geometry["bounds_xyz"])
-        if isinstance(geometry.get("z_percentiles"), Mapping):
-            entry["z_m"] = dict(geometry["z_percentiles"])
-        if isinstance(geometry.get("points_xyz"), list) and geometry["points_xyz"]:
-            entry["points_m"] = geometry["points_xyz"]
+        entry = {**base, "position_m": median}
+        if (z_rng := _z_range(geometry)) is not None:
+            entry["z_range_m"] = z_rng
         return [(key, state_version, entry)]
 
     if method == "segment":
@@ -394,13 +398,11 @@ def _extract_locate_entries(payload: Mapping[str, Any]) -> list[tuple[str, int |
             and payload.get("geometry_valid") is not False
         )
         if has_3d:
-            entry = {"frame": "world", **base, "position_m": geometry["median_xyz"]}
-            if isinstance(geometry.get("bounds_xyz"), Mapping):
-                entry["bounds_m"] = dict(geometry["bounds_xyz"])
-            if isinstance(geometry.get("z_percentiles"), Mapping):
-                entry["z_m"] = dict(geometry["z_percentiles"])
+            entry = {**base, "position_m": geometry["median_xyz"]}
+            if (z_rng := _z_range(geometry)) is not None:
+                entry["z_range_m"] = z_rng
         elif isinstance(payload.get("box"), list) and len(payload["box"]) == 4:
-            entry = {"frame": "image", **base}
+            entry = {**base}
         else:
             return []
         if isinstance(payload.get("box"), list) and len(payload["box"]) == 4:
@@ -419,7 +421,7 @@ def _extract_locate_entries(payload: Mapping[str, Any]) -> list[tuple[str, int |
             item["camera"] for item in observations
             if isinstance(item, Mapping) and isinstance(item.get("camera"), str)
         ] if isinstance(observations, list) else []
-        entry = {"frame": "world", **base}
+        entry = {**base}
         if cameras:
             entry["cameras"] = cameras
         entry["position_m"] = geometry["point_xyz"]
@@ -437,7 +439,7 @@ def _extract_locate_entries(payload: Mapping[str, Any]) -> list[tuple[str, int |
         ]
         if not valid_points:
             return []
-        entry = {"frame": "world", **base, "points_m": valid_points}
+        entry = {**base, "points_m": valid_points}
         if isinstance(payload.get("table_plane"), Mapping):
             entry["table_plane"] = dict(payload["table_plane"])
         return [(key, state_version, entry)]
@@ -445,7 +447,7 @@ def _extract_locate_entries(payload: Mapping[str, Any]) -> list[tuple[str, int |
     return []
 
 
-def latest_located_objects(messages: list[Message]) -> dict[str, dict[str, Any]]:
+def latest_located_objects(messages: list[Message], *, max_objects: int = MAX_LOCATED_OBJECTS) -> dict[str, dict[str, Any]]:
     """Maintain per-object locate results across compacted turns without rolling back."""
     objects: dict[str, dict[str, Any]] = {}
     versions: dict[str, int] = {}
@@ -458,7 +460,13 @@ def latest_located_objects(messages: list[Message]) -> dict[str, dict[str, Any]]
             versions[key] = version
         elif prev is not None:
             return
+        # Move updated/added key to the end so the recency cap keeps the newest entries.
+        objects.pop(key, None)
         objects[key] = entry
+        while max_objects > 0 and len(objects) > max_objects:
+            oldest = next(iter(objects))
+            objects.pop(oldest, None)
+            versions.pop(oldest, None)
 
     for block in _iter_maintained_blocks(messages):
         prior = block.get("located_objects")
