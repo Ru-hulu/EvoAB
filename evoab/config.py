@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
 from pathlib import Path
@@ -89,6 +90,27 @@ def resolve_settings(args, integration_spec, *, explicit=(), agent_enabled=True)
     args.initial_observation = bool(getattr(args, "initial_observation", False))
     args.temperature = getattr(args, "temperature", None)
     args.max_tokens = getattr(args, "max_tokens", None)
+    raw_extra = getattr(args, "extra_body", None)
+    if raw_extra is None:
+        raw_extra = runtime_env("EXTRA_BODY")
+    if isinstance(raw_extra, str):
+        raw_extra = raw_extra.strip()
+        if not raw_extra:
+            args.extra_body = None
+        else:
+            try:
+                parsed_extra = json.loads(raw_extra)
+            except ValueError as exc:
+                raise ValueError(f"--extra-body must be valid JSON: {exc}") from exc
+            if not isinstance(parsed_extra, dict):
+                raise ValueError("--extra-body must be a JSON object")
+            args.extra_body = parsed_extra
+    elif isinstance(raw_extra, dict):
+        args.extra_body = dict(raw_extra) or None
+    elif raw_extra is None:
+        args.extra_body = None
+    else:
+        raise ValueError("--extra-body must be a JSON object")
 
     if not agent_enabled:
         args.model = None
@@ -186,6 +208,7 @@ class AgentConfig(BaseModel):
     reasoning_effort: ReasoningEffort | None = None
     temperature: float | None = None
     max_tokens: int | None = Field(default=None, gt=0)
+    extra_body: dict[str, Any] | None = None
 
 
 class SessionConfig(BaseModel):

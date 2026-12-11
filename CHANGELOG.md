@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Switch to a prefix-cache-friendly context layout and add `--extra-body` /
+  streaming support for thinking models:
+  - Replaced the single-turn sliding window (`latest_tool_turn`) with
+    `build_turn_messages()`: the full text transcript (`system`, `user`,
+    `assistant`, `tool`) stays strictly append-only and byte-for-byte immutable
+    across turns for automatic KV prefix caching, while all per-turn dynamic
+    state (`robot_state`, `located_objects`), pending tool overlay images, and
+    live `current_observation` frames are placed in a single trailing ephemeral
+    `user` message.
+  - Compacted per-turn `current_observation` metadata to carry `snapshot_id`,
+    `state_version`, `step`, and per-camera `image_size` (omitting local disk
+    paths and repeated raw `intrinsic_K`/`T_world_from_optical` matrices).
+  - Added `--extra-body` (`EVOAB_EXTRA_BODY` / `AgentConfig.extra_body`) and
+    SSE streaming support in `OpenAIClient` (automatically enabled when
+    `extra_body.enable_thinking` is set) with full `reasoning_content`,
+    tool-call delta assembly, and `cached_input_tokens` usage reporting.
+
 - Slim model-facing prompts, environment descriptions, `located_objects`, and
   motion tool receipts to remove context clutter:
   - Compacted `environment_for_model()` to omit internal service/artifact

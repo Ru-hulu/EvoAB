@@ -66,7 +66,7 @@ def _turn_observation_provider(episode):
 
     def provide():
         from evoab.tools.presentation import round_physical
-        from evoab.tools.scene.perception import snapshot_images, snapshot_metadata
+        from evoab.tools.scene.perception import image_size, snapshot_images
 
         snapshot = None
         if getattr(episode, "finished", False) or getattr(getattr(episode, "env", None), "uncertain", False):
@@ -79,12 +79,21 @@ def _turn_observation_provider(episode):
             return None
         episode.presented_snapshot_id = snapshot["snapshot_id"]
         images = snapshot_images(episode.env, snapshot, camera_names, mirror=episode.artifact_mirror)
+        cameras_meta = {}
+        for image in images:
+            cam_entry = (snapshot.get("cameras") or {}).get(image.name) or {}
+            cam_info: dict[str, Any] = {}
+            if "image_size" in cam_entry:
+                cam_info["image_size"] = image_size(cam_entry["image_size"])
+            cal = cam_entry.get("calibration")
+            if isinstance(cal, dict) and cal.get("status") not in (None, "valid"):
+                cam_info["calibration"] = {k: v for k, v in cal.items() if k in ("status", "reason")}
+            cameras_meta[image.name] = cam_info
         metadata = round_physical({
             "snapshot_id": snapshot["snapshot_id"],
             "state_version": snapshot["state_version"],
             "step": (snapshot.get("state") or {}).get("native_steps"),
-            "image_cameras": [image.name for image in images],
-            **snapshot_metadata(snapshot, [image.name for image in images], mirror=episode.artifact_mirror),
+            "cameras": cameras_meta,
         })
         return metadata, images
 

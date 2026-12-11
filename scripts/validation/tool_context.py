@@ -17,10 +17,10 @@ from tool_composition import config
 from evoab import AgentConfig, Session
 from evoab.agent.client import OpenAIClient
 from evoab.agent.context.tool_turn import (
+    build_turn_messages,
     format_robot_state_snapshot,
     latest_located_objects,
     latest_robot_state,
-    latest_tool_turn,
 )
 from evoab.envs.protocol.client import EnvironmentClient
 from evoab.tools.scene.provider import tool_specs
@@ -51,17 +51,16 @@ def tool_response(*calls):
 
 
 class ToolContextTests(unittest.TestCase):
-    def test_preserves_initial_reference_and_pending_recovery(self):
+    def test_preserves_full_append_only_prefix_without_mutating_input(self):
         task = {"role": "user", "content": [{"type": "text", "text": "Return to this pose"},
                                             {"type": "image_url", "image_url": {"url": "reference"}}]}
-        initial = [task]
         correction = {"role": "user", "content": "Correct the tool arguments"}
-        self.assertEqual(latest_tool_turn(initial, [task, correction]), [task, correction])
+        self.assertEqual(build_turn_messages([task, correction]), [task, correction])
         action = {"role": "assistant", "tool_calls": [{"id": "latest"}], "content": "Check the pose"}
         receipt = {"role": "tool", "tool_call_id": "latest", "content": "pose"}
         old = {"role": "assistant", "tool_calls": [{"id": "previous"}]}
         before = [task, old, {"role": "tool", "tool_call_id": "previous"}, action, receipt, correction]
-        self.assertEqual(latest_tool_turn(initial, before), [task, action, receipt, correction])
+        self.assertEqual(build_turn_messages(before), before)
         self.assertEqual(len(before), 6)
 
     def test_robot_state_embodiments_monotonic_update_and_persistence(self):
@@ -69,7 +68,7 @@ class ToolContextTests(unittest.TestCase):
         initial = [task]
         # Absent before any state-bearing tool succeeds.
         self.assertIsNone(latest_robot_state(initial))
-        self.assertEqual(latest_tool_turn(initial, initial), initial)
+        self.assertEqual(build_turn_messages(initial), initial)
 
         # Dual-arm X5 after move at step 12.
         move_receipt = {
@@ -142,9 +141,10 @@ class ToolContextTests(unittest.TestCase):
             {"role": "assistant", "tool_calls": [{"id": "c2"}]}, old_view_receipt,
             locate_call, locate_receipt, failed_view,
         ]
-        window = latest_tool_turn(initial, transcript, arm_control_frames=frames)
-        self.assertEqual(len(window), 5)
-        rs = json.loads(window[1]["content"])["robot_state"]
+        window = build_turn_messages(transcript, arm_control_frames=frames)
+        self.assertEqual(len(window), len(transcript) + 1)
+        self.assertEqual(window[:-1], transcript)
+        rs = json.loads(window[-1]["content"][0]["text"])["robot_state"]
         self.assertEqual(set(rs), {"initial_pose", "now_pose"})
         init_pose, slot = rs["initial_pose"], rs["now_pose"]
         self.assertNotIn("frame", init_pose)
@@ -177,8 +177,8 @@ class ToolContextTests(unittest.TestCase):
             arm_control_frames={"right": "x5_grasp_site"},
             source="delegation_start",
         )
-        deleg_window = latest_tool_turn(initial, initial, initial_robot_state=step0, current_robot_state=step12)
-        deleg_rs = json.loads(deleg_window[1]["content"])["robot_state"]
+        deleg_window = build_turn_messages(initial, initial_robot_state=step0, current_robot_state=step12)
+        deleg_rs = json.loads(deleg_window[-1]["content"][0]["text"])["robot_state"]
         self.assertEqual(deleg_rs["initial_pose"]["step"], 0)
         self.assertEqual(deleg_rs["initial_pose"]["source"], "initial")
         self.assertEqual(deleg_rs["now_pose"]["step"], 12)
@@ -332,8 +332,9 @@ class ToolContextTests(unittest.TestCase):
             {"role": "assistant", "tool_calls": [{"id": "l6"}]}, segment_2d,
             {"role": "assistant", "tool_calls": [{"id": "m1"}]}, move_receipt,
         ]
-        window = latest_tool_turn([task], transcript, arm_control_frames={"arm": "gripper_center"})
-        maintained = json.loads(window[1]["content"])
+        window = build_turn_messages(transcript, arm_control_frames={"arm": "gripper_center"})
+        self.assertEqual(window[:-1], transcript)
+        maintained = json.loads(window[-1]["content"][0]["text"])
         self.assertIn("robot_state", maintained)
         self.assertIn("located_objects", maintained)
         objs = maintained["located_objects"]
@@ -589,12 +590,35 @@ class ToolContextTests(unittest.TestCase):
                 return found
 
             # Every request after R2 (even 5 turns after locate and 2 consecutive failed moves!)
-            # must carry exactly ONE maintained block with both robot_state AND located_objects["object a"].
+            # must carry exactly ONE maintained block in the trailing ephemeral user message,
+            # while the entire earlier prefix stays byte-for-byte identical for prefix caching.
             for idx in range(2, 7):
                 slots = maintained_slots(sent[idx])
                 self.assertEqual(len(slots), 1, f"request {idx + 1} expected 1 maintained slot, got {len(slots)}")
                 self.assertIn("robot_state", slots[0])
                 self.assertIn("object a", slots[0].get("located_objects", {}))
+            # Prefix invariance across all 7 turns: turn t-1's prefix messages[:-1] is an exact prefix of turn t's messages[:-1].
+            for idx in range(1, len(sent)):
+                prev_prefix = sent[idx - 1]["messages"][:-1]
+                curr_prefix = sent[idx]["messages"][:-1]
+                self.assertEqual(
+                    curr_prefix[:len(prev_prefix)], prev_prefix,
+                    f"prefix broke between request {idx} and {idx + 1}",
+                )
+            # Zero image blocks anywhere in the cached prefix (all images live exclusively in the trailing user message).
+            for idx, body in enumerate(sent):
+                for msg in body["messages"][:-1]:
+                    content = msg.get("content")
+                    if isinstance(content, list):
+                        self.assertFalse(
+                            any(b.get("type") == "image_url" for b in content if isinstance(b, dict)),
+                            f"request {idx + 1} leaked an image into the cached prefix",
+                        )
+                # Trailing ephemeral message carries compact current_observation without raw calibration matrices.
+                tail_text = json.dumps(body["messages"][-1]["content"])
+                self.assertIn("current_observation", tail_text)
+                self.assertNotIn("intrinsic_K", tail_text)
+                self.assertNotIn("T_world_from_optical", tail_text)
             # Final request (after 2 moves + 2 consecutive failed moves) still has Step-0 initial_pose, step=2 now_pose, and object a.
             final_slot = maintained_slots(sent[6])[0]
             self.assertEqual(final_slot["robot_state"]["initial_pose"]["state_version"], 0)
@@ -675,7 +699,11 @@ class ToolContextTests(unittest.TestCase):
             # After failed move, previous valid robot_state (initial_pose + now_pose) is preserved.
             self.assertEqual(robot_states(last), robot_states(batch))
 
-            for body, expected_ids in zip(sent, ([], ["first"], ["first"], ["left", "right"], ["bad"]), strict=True):
+            for body, expected_ids in zip(
+                sent,
+                ([], ["first"], ["first"], ["first", "left", "right"], ["first", "left", "right", "bad"]),
+                strict=True,
+            ):
                 assistant_ids = [
                     tc["id"] for item in body["messages"] if item.get("role") == "assistant"
                     for tc in (item.get("tool_calls") or [])
@@ -722,7 +750,7 @@ class ToolContextTests(unittest.TestCase):
         inbox = ImageInbox()
         inbox.add("capture_scene", [ImageAttachment(rgb_buf.getvalue(), mime_type="image/png", name="head")])
         drained = inbox.drain()
-        urls = [b["image_url"]["url"] for b in drained[0]["content"] if b.get("type") == "image_url"]
+        urls = [b["image_url"]["url"] for b in drained if b.get("type") == "image_url"]
         self.assertEqual(len(urls), 1)
         self.assertTrue(urls[0].startswith("data:image/jpeg;base64,"))
 
@@ -797,6 +825,56 @@ class ToolContextTests(unittest.TestCase):
         self.assertEqual(len(capped), 12)
         self.assertEqual(list(capped.keys())[0], "obj_3")
         self.assertEqual(list(capped.keys())[-1], "obj_14")
+
+    def test_streaming_client_with_extra_body_and_cached_usage(self):
+        captured: list[dict] = []
+        sse_lines = [
+            'data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"qwen4-max","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"Think "},"finish_reason":null}]}',
+            'data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"qwen4-max","choices":[{"index":0,"delta":{"reasoning_content":"step.","content":"Calling move.","tool_calls":[{"index":0,"id":"tc_1","type":"function","function":{"name":"move","arguments":"{\\"arm\\":"}}]},"finish_reason":null}]}',
+            'data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"qwen4-max","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":" \\"left\\"}"}}]},"finish_reason":"tool_calls"}]}',
+            'data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"qwen4-max","choices":[],"usage":{"prompt_tokens":4000,"completion_tokens":80,"total_tokens":4080,"prompt_tokens_details":{"cached_tokens":3200},"completion_tokens_details":{"reasoning_tokens":50}}}',
+            "data: [DONE]",
+        ]
+        sse_body = ("\n\n".join(sse_lines) + "\n\n").encode("utf-8")
+
+        async def respond(request):
+            captured.append(json.loads(request.content))
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_body)
+
+        async def _run():
+            sdk = AsyncOpenAI(
+                api_key="fixture",
+                base_url="http://fixture.invalid/v1",
+                max_retries=0,
+                http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+            )
+            client = OpenAIClient(
+                "qwen4-max",
+                base_url="http://fixture.invalid/v1",
+                api_key="fixture",
+                extra_body={"enable_thinking": True},
+            )
+            client._sdk = sdk
+            try:
+                return await client.chat([{"role": "user", "content": "hi"}])
+            finally:
+                await client.aclose()
+
+        completion = asyncio.run(_run())
+        self.assertIsNone(completion.error)
+        self.assertEqual(completion.reasoning, "Think step.")
+        self.assertEqual(completion.content, "Calling move.")
+        self.assertEqual(completion.finish_reason, "tool_calls")
+        self.assertEqual(len(completion.tool_calls), 1)
+        self.assertEqual(completion.tool_calls[0].id, "tc_1")
+        self.assertEqual(completion.tool_calls[0].name, "move")
+        self.assertEqual(completion.tool_calls[0].arguments, {"arm": "left"})
+        self.assertEqual(completion.usage["input_tokens"], 4000)
+        self.assertEqual(completion.usage["cached_input_tokens"], 3200)
+        self.assertEqual(completion.usage["reasoning_tokens"], 50)
+        self.assertTrue(captured[0]["enable_thinking"])
+        self.assertTrue(captured[0]["stream"])
+        self.assertEqual(captured[0]["stream_options"], {"include_usage": True})
 
 
 if __name__ == "__main__":

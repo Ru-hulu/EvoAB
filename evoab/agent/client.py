@@ -63,25 +63,33 @@ def resolve_api_credentials(
     return resolved_base, resolved_key
 
 
-def _parse_tool_call(raw: Any, index: int) -> ToolCallItem:
-    call_id = getattr(raw, "id", None) or f"call_{index}"
-    fn = getattr(raw, "function", None)
-    name = getattr(fn, "name", None) or ""
-    raw_args = getattr(fn, "arguments", None)
+def _build_tool_call(call_id: str | None, name: str | None, raw_args: Any, index: int) -> ToolCallItem:
+    resolved_id = call_id or f"call_{index}"
+    resolved_name = name or ""
     if raw_args is None or raw_args == "":
-        return ToolCallItem(id=call_id, name=name, arguments={}, raw_arguments="{}")
+        return ToolCallItem(id=resolved_id, name=resolved_name, arguments={}, raw_arguments="{}")
     if isinstance(raw_args, dict):
-        return ToolCallItem(id=call_id, name=name, arguments=raw_args,
+        return ToolCallItem(id=resolved_id, name=resolved_name, arguments=raw_args,
                             raw_arguments=json.dumps(raw_args, ensure_ascii=False))
     try:
         parsed = json.loads(raw_args)
         if not isinstance(parsed, dict):
-            return ToolCallItem(id=call_id, name=name, raw_arguments=str(raw_args),
+            return ToolCallItem(id=resolved_id, name=resolved_name, raw_arguments=str(raw_args),
                                 parse_error="Tool arguments must be a JSON object")
-        return ToolCallItem(id=call_id, name=name, arguments=parsed, raw_arguments=str(raw_args))
+        return ToolCallItem(id=resolved_id, name=resolved_name, arguments=parsed, raw_arguments=str(raw_args))
     except ValueError as exc:
-        return ToolCallItem(id=call_id, name=name, raw_arguments=str(raw_args),
+        return ToolCallItem(id=resolved_id, name=resolved_name, raw_arguments=str(raw_args),
                             parse_error=f"Invalid JSON tool arguments: {exc}")
+
+
+def _parse_tool_call(raw: Any, index: int) -> ToolCallItem:
+    fn = getattr(raw, "function", None)
+    return _build_tool_call(
+        getattr(raw, "id", None),
+        getattr(fn, "name", None),
+        getattr(fn, "arguments", None),
+        index,
+    )
 
 
 class OpenAIClient:
@@ -96,6 +104,8 @@ class OpenAIClient:
         reasoning_effort: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        extra_body: dict[str, Any] | None = None,
+        stream: bool = False,
         control: EpisodeControl | None = None,
         verifier: bool = False,
     ) -> None:
@@ -108,6 +118,8 @@ class OpenAIClient:
         self.reasoning_effort = reasoning_effort
         self.temperature = temperature
         self.max_tokens = max_tokens
+        self.extra_body = dict(extra_body) if extra_body else None
+        self.stream = bool(stream) or bool((self.extra_body or {}).get("enable_thinking"))
         self.control = control
         self._sdk: Any = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -126,14 +138,13 @@ class OpenAIClient:
             self._sdk = AsyncOpenAI(**kwargs)
         return self._sdk
 
-    async def _send(
+    def _request_params(
         self,
         *,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
         tool_choice: str | dict[str, Any] | None = None,
-    ) -> Any:
-        sdk = self._ensure_sdk()
+    ) -> dict[str, Any]:
         params: dict[str, Any] = {"model": self.model, "messages": messages}
         if tools:
             params["tools"] = tools
@@ -145,7 +156,79 @@ class OpenAIClient:
             params["temperature"] = self.temperature
         if self.max_tokens is not None:
             params["max_tokens"] = self.max_tokens
-        return await sdk.chat.completions.create(**params)
+        if self.extra_body:
+            params["extra_body"] = dict(self.extra_body)
+        return params
+
+    async def _send(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
+    ) -> tuple[str, str, tuple[ToolCallItem, ...], str, dict[str, int]]:
+        sdk = self._ensure_sdk()
+        params = self._request_params(messages=messages, tools=tools, tool_choice=tool_choice)
+        if not self.stream:
+            response = await sdk.chat.completions.create(**params)
+            choice = response.choices[0] if getattr(response, "choices", None) else None
+            message = getattr(choice, "message", None)
+            content = getattr(message, "content", None) or ""
+            reasoning = (
+                getattr(message, "reasoning_content", None)
+                or getattr(message, "reasoning", None)
+                or ""
+            )
+            raw_calls = getattr(message, "tool_calls", None) or ()
+            parsed_calls = tuple(_parse_tool_call(item, i) for i, item in enumerate(raw_calls))
+            finish_reason = getattr(choice, "finish_reason", None) or ("tool_calls" if parsed_calls else "stop")
+            usage = normalize_usage(getattr(response, "usage", None), requests=1)
+            return content, reasoning, parsed_calls, finish_reason, usage
+
+        params["stream"] = True
+        params["stream_options"] = {"include_usage": True}
+        stream = await sdk.chat.completions.create(**params)
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        call_buffers: dict[int, dict[str, Any]] = {}
+        finish_reason: str | None = None
+        raw_usage: Any = None
+        async for chunk in stream:
+            if getattr(chunk, "usage", None) is not None:
+                raw_usage = chunk.usage
+            choices = getattr(chunk, "choices", None) or ()
+            if not choices:
+                continue
+            choice = choices[0]
+            if getattr(choice, "finish_reason", None):
+                finish_reason = choice.finish_reason
+            delta = getattr(choice, "delta", None)
+            if delta is None:
+                continue
+            if text := getattr(delta, "content", None):
+                content_parts.append(text)
+            if thought := (getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)):
+                reasoning_parts.append(thought)
+            for raw_tc in getattr(delta, "tool_calls", None) or ():
+                idx = getattr(raw_tc, "index", None)
+                if idx is None:
+                    idx = len(call_buffers)
+                slot = call_buffers.setdefault(idx, {"id": None, "name": "", "arguments": []})
+                if tc_id := getattr(raw_tc, "id", None):
+                    slot["id"] = tc_id
+                fn = getattr(raw_tc, "function", None)
+                if fn is not None:
+                    if fn_name := getattr(fn, "name", None):
+                        slot["name"] += fn_name
+                    if fn_args := getattr(fn, "arguments", None):
+                        slot["arguments"].append(fn_args)
+        parsed_calls = tuple(
+            _build_tool_call(slot["id"], slot["name"], "".join(slot["arguments"]), idx)
+            for idx, slot in sorted(call_buffers.items())
+        )
+        resolved_finish = finish_reason or ("tool_calls" if parsed_calls else "stop")
+        usage = normalize_usage(raw_usage, requests=1)
+        return "".join(content_parts), "".join(reasoning_parts), parsed_calls, resolved_finish, usage
 
     async def chat(
         self,
@@ -158,11 +241,13 @@ class OpenAIClient:
         clock = time.perf_counter()
         try:
             if self.control is not None:
-                response = await self.control.model_call(
+                content, reasoning, parsed_calls, finish_reason, usage = await self.control.model_call(
                     self._send, messages=messages, tools=tools, tool_choice=tool_choice,
                 )
             else:
-                response = await self._send(messages=messages, tools=tools, tool_choice=tool_choice)
+                content, reasoning, parsed_calls, finish_reason, usage = await self._send(
+                    messages=messages, tools=tools, tool_choice=tool_choice,
+                )
         except (EpisodeStopped, asyncio.CancelledError):
             raise
         except Exception as exc:  # noqa: BLE001 - report provider failures cleanly to the run record.
@@ -173,18 +258,6 @@ class OpenAIClient:
                 error=f"{type(exc).__name__}: {exc}",
             )
         latency = round(max(0.0, time.perf_counter() - clock), 4)
-        choice = response.choices[0] if getattr(response, "choices", None) else None
-        message = getattr(choice, "message", None)
-        content = getattr(message, "content", None) or ""
-        reasoning = (
-            getattr(message, "reasoning_content", None)
-            or getattr(message, "reasoning", None)
-            or ""
-        )
-        raw_calls = getattr(message, "tool_calls", None) or ()
-        parsed_calls = tuple(_parse_tool_call(item, i) for i, item in enumerate(raw_calls))
-        finish_reason = getattr(choice, "finish_reason", None) or ("tool_calls" if parsed_calls else "stop")
-        usage = normalize_usage(getattr(response, "usage", None), requests=1)
         return Completion(
             content=content,
             reasoning=reasoning,

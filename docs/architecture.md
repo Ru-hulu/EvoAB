@@ -83,27 +83,24 @@ The bound episode supplies the callable schemas:
 
 - **Action representations** (`act: [... action]`): `abs_eef`, `delta_eef` (through
   the environment's IK), `joint_abs`.
-- **Context.** Each tool-calling role sends an independent model request with its
-  original instructions and task (including any initial reference images), a
-  maintained state block (required `robot_state` containing immutable Step-0
-  `initial_pose` and monotonically updated `now_pose`, plus optional per-object
-  `located_objects` keyed by `locate`'s `target` once localization succeeds),
-  the latest assistant tool-call batch with every matching receipt and overlay,
-  and a `current_observation` block automatically attaching fresh calibrated RGB
-  images from all episode cameras together with their immutable `snapshot_id`
-  (cached by `state_version` so unchanged scenes cost zero extra renders).
-  `locate` defaults `snapshot_id` to the current turn's presented snapshot and
-  supports batching multiple `{target, points}` entries in a single
-  `method="pixels"` call with one combined overlay. `robot_state` is seeded from
-  Turn 1 for both entry and delegated roles so arm-reset tasks never need to
-  re-query `view_env_state(step=0)`, adapts to the connected embodiment (`arms`,
-  optional `base` and `torso`), and updates `now_pose` and `located_objects`
-  monotonically by `(state_version, measured_at)` so historical lookups,
-  unversioned updates, or failed calls never roll them back. Corrections during
-  response recovery stay with the current turn. Request parameters and
-  registered tool schemas accompany each normal request. The recorder consumes
-  the full episode transcript. A role acting only through `action` sees its
-  configured stateless window of frames.
+- **Context.** Each model request uses a prefix-cache-friendly layout: an
+  immutable, append-only text transcript (`system`, initial `user` task, and
+  all prior `assistant`/`tool` exchanges with no inline historical images)
+  followed by one trailing ephemeral `user` message carrying all per-turn
+  dynamic state (`robot_state` with immutable Step-0 `initial_pose` and
+  monotonically updated `now_pose`, plus `located_objects` keyed by canonical
+  target name), any pending overlay images from the immediately preceding tool
+  turn, and the compact `current_observation` block (`snapshot_id`,
+  `state_version`, `step`, per-camera `image_size`) with fresh RGB frames from
+  all episode cameras (cached per `state_version`). Because the prefix before
+  the trailing user message is byte-for-byte invariant across turns, providers
+  with automatic KV prefix caching reuse the entire growing history while
+  avoiding historical image bloat. `locate` defaults `snapshot_id` to the
+  current turn's presented snapshot and supports batching multiple
+  `{target, points}` entries in a single `method="pixels"` call. `robot_state`
+  is seeded from Turn 1 and updates monotonically by `(state_version,
+  measured_at)` so historical lookups, unversioned updates, or failed calls
+  never roll state back.
 - **Loops**: single episode, or an episode sequence that carries programs.
 
 The scene provider uses a supplied `--sam3-url` for segmentation and depth or
