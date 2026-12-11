@@ -9,7 +9,7 @@ from .prompt import (
     assemble_prompt,
 )
 
-TOOL_CONTEXT = "prefix_cache_turn"
+TOOL_CONTEXT = "latest_tool_turn"
 
 __all__ = [
     "TOOL_CONTEXT",

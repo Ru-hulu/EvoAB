@@ -529,6 +529,7 @@ def turn_ephemeral_message(
 
 
 def build_turn_messages(
+    initial: list[Message],
     messages: list[Message],
     *,
     arm_control_frames: Mapping[str, str] | None = None,
@@ -537,7 +538,7 @@ def build_turn_messages(
     pending_image_blocks: Sequence[Mapping[str, Any]] = (),
     observation: tuple[Mapping[str, Any], Sequence[Any]] | None = None,
 ) -> list[Message]:
-    """Keep the append-only text prefix immutable and place per-turn state/images in one trailing user message."""
+    """Keep the immutable initial prefix, only the latest tool-call turn, and one trailing ephemeral user message."""
     state = latest_robot_state(
         messages,
         arm_control_frames=arm_control_frames,
@@ -551,20 +552,29 @@ def build_turn_messages(
         pending_image_blocks=pending_image_blocks,
         observation=observation,
     )
-    return [*messages, ephemeral] if ephemeral is not None else list(messages)
+    tail: list[Message] = list(messages[len(initial):])
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if message.get("role") == "assistant" and message.get("tool_calls"):
+            tail = list(messages[index:])
+            break
+    window = [*initial, *tail]
+    return [*window, ephemeral] if ephemeral is not None else window
 
 
 class ToolTurnContext:
-    """Assemble prefix-cache-friendly turn messages: immutable text prefix + one trailing ephemeral user message."""
+    """Assemble single-turn sliding-window requests: static prefix + latest tool batch + one trailing ephemeral user message."""
 
     def __init__(
         self,
+        initial: list[Message],
         *,
         arm_control_frames: Mapping[str, str] | None = None,
         initial_robot_state: Mapping[str, Any] | None = None,
         current_robot_state: Mapping[str, Any] | None = None,
         observation_provider: Callable[[], tuple[dict[str, Any], list[Any]] | None] | None = None,
     ) -> None:
+        self.initial_messages = initial
         self.arm_control_frames = dict(arm_control_frames or {})
         self.initial_robot_state = dict(initial_robot_state) if _is_pose_snapshot(initial_robot_state) else None
         self.current_robot_state = dict(current_robot_state) if _is_pose_snapshot(current_robot_state) else None
@@ -580,6 +590,7 @@ class ToolTurnContext:
         if self.observation_provider is not None:
             observation = await asyncio.to_thread(self.observation_provider)
         return build_turn_messages(
+            self.initial_messages,
             messages,
             arm_control_frames=self.arm_control_frames,
             initial_robot_state=self.initial_robot_state,

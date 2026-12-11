@@ -2,15 +2,14 @@
 
 ## Unreleased
 
-- Switch to a prefix-cache-friendly context layout and add `--extra-body` /
-  streaming support for thinking models:
-  - Replaced the single-turn sliding window (`latest_tool_turn`) with
-    `build_turn_messages()`: the full text transcript (`system`, `user`,
-    `assistant`, `tool`) stays strictly append-only and byte-for-byte immutable
-    across turns for automatic KV prefix caching, while all per-turn dynamic
-    state (`robot_state`, `located_objects`), pending tool overlay images, and
-    live `current_observation` frames are placed in a single trailing ephemeral
-    `user` message.
+- Consolidate per-turn dynamic state and images into a single trailing user
+  message while keeping the single-turn sliding window and adding
+  `--extra-body` / streaming support:
+  - Kept the bounded single-turn window (`[system, user0]` immutable prefix +
+    only the latest `assistant`/`tool` batch) while moving all per-turn dynamic
+    content (`robot_state`, `located_objects`, pending tool overlay images, and
+    compact `current_observation` + live RGB frames) into one trailing
+    ephemeral `user` message (`build_turn_messages` / `turn_ephemeral_message`).
   - Compacted per-turn `current_observation` metadata to carry `snapshot_id`,
     `state_version`, `step`, and per-camera `image_size` (omitting local disk
     paths and repeated raw `intrinsic_K`/`T_world_from_optical` matrices).

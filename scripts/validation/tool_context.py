@@ -51,16 +51,17 @@ def tool_response(*calls):
 
 
 class ToolContextTests(unittest.TestCase):
-    def test_preserves_full_append_only_prefix_without_mutating_input(self):
+    def test_preserves_initial_reference_latest_turn_and_pending_recovery(self):
         task = {"role": "user", "content": [{"type": "text", "text": "Return to this pose"},
                                             {"type": "image_url", "image_url": {"url": "reference"}}]}
+        initial = [task]
         correction = {"role": "user", "content": "Correct the tool arguments"}
-        self.assertEqual(build_turn_messages([task, correction]), [task, correction])
+        self.assertEqual(build_turn_messages(initial, [task, correction]), [task, correction])
         action = {"role": "assistant", "tool_calls": [{"id": "latest"}], "content": "Check the pose"}
         receipt = {"role": "tool", "tool_call_id": "latest", "content": "pose"}
         old = {"role": "assistant", "tool_calls": [{"id": "previous"}]}
         before = [task, old, {"role": "tool", "tool_call_id": "previous"}, action, receipt, correction]
-        self.assertEqual(build_turn_messages(before), before)
+        self.assertEqual(build_turn_messages(initial, before), [task, action, receipt, correction])
         self.assertEqual(len(before), 6)
 
     def test_robot_state_embodiments_monotonic_update_and_persistence(self):
@@ -68,7 +69,7 @@ class ToolContextTests(unittest.TestCase):
         initial = [task]
         # Absent before any state-bearing tool succeeds.
         self.assertIsNone(latest_robot_state(initial))
-        self.assertEqual(build_turn_messages(initial), initial)
+        self.assertEqual(build_turn_messages(initial, initial), initial)
 
         # Dual-arm X5 after move at step 12.
         move_receipt = {
@@ -141,9 +142,10 @@ class ToolContextTests(unittest.TestCase):
             {"role": "assistant", "tool_calls": [{"id": "c2"}]}, old_view_receipt,
             locate_call, locate_receipt, failed_view,
         ]
-        window = build_turn_messages(transcript, arm_control_frames=frames)
-        self.assertEqual(len(window), len(transcript) + 1)
-        self.assertEqual(window[:-1], transcript)
+        window = build_turn_messages(initial, transcript, arm_control_frames=frames)
+        # initial [task] + latest tool batch [locate_call, locate_receipt, failed_view] + trailing ephemeral user
+        self.assertEqual(len(window), 5)
+        self.assertEqual(window[:4], [task, locate_call, locate_receipt, failed_view])
         rs = json.loads(window[-1]["content"][0]["text"])["robot_state"]
         self.assertEqual(set(rs), {"initial_pose", "now_pose"})
         init_pose, slot = rs["initial_pose"], rs["now_pose"]
@@ -177,7 +179,7 @@ class ToolContextTests(unittest.TestCase):
             arm_control_frames={"right": "x5_grasp_site"},
             source="delegation_start",
         )
-        deleg_window = build_turn_messages(initial, initial_robot_state=step0, current_robot_state=step12)
+        deleg_window = build_turn_messages(initial, initial, initial_robot_state=step0, current_robot_state=step12)
         deleg_rs = json.loads(deleg_window[-1]["content"][0]["text"])["robot_state"]
         self.assertEqual(deleg_rs["initial_pose"]["step"], 0)
         self.assertEqual(deleg_rs["initial_pose"]["source"], "initial")
@@ -332,8 +334,9 @@ class ToolContextTests(unittest.TestCase):
             {"role": "assistant", "tool_calls": [{"id": "l6"}]}, segment_2d,
             {"role": "assistant", "tool_calls": [{"id": "m1"}]}, move_receipt,
         ]
-        window = build_turn_messages(transcript, arm_control_frames={"arm": "gripper_center"})
-        self.assertEqual(window[:-1], transcript)
+        window = build_turn_messages([task], transcript, arm_control_frames={"arm": "gripper_center"})
+        self.assertEqual(len(window), 4)
+        self.assertEqual(window[0], task)
         maintained = json.loads(window[-1]["content"][0]["text"])
         self.assertIn("robot_state", maintained)
         self.assertIn("located_objects", maintained)
@@ -591,28 +594,25 @@ class ToolContextTests(unittest.TestCase):
 
             # Every request after R2 (even 5 turns after locate and 2 consecutive failed moves!)
             # must carry exactly ONE maintained block in the trailing ephemeral user message,
-            # while the entire earlier prefix stays byte-for-byte identical for prefix caching.
+            # while the static [system, user0] prefix stays byte-for-byte identical and older turns are dropped.
             for idx in range(2, 7):
                 slots = maintained_slots(sent[idx])
                 self.assertEqual(len(slots), 1, f"request {idx + 1} expected 1 maintained slot, got {len(slots)}")
                 self.assertIn("robot_state", slots[0])
                 self.assertIn("object a", slots[0].get("located_objects", {}))
-            # Prefix invariance across all 7 turns: turn t-1's prefix messages[:-1] is an exact prefix of turn t's messages[:-1].
-            for idx in range(1, len(sent)):
-                prev_prefix = sent[idx - 1]["messages"][:-1]
-                curr_prefix = sent[idx]["messages"][:-1]
-                self.assertEqual(
-                    curr_prefix[:len(prev_prefix)], prev_prefix,
-                    f"prefix broke between request {idx} and {idx + 1}",
-                )
-            # Zero image blocks anywhere in the cached prefix (all images live exclusively in the trailing user message).
+            # Static prefix [system, user0] is byte-for-byte invariant across all 7 turns,
+            # and every turn keeps at most 1 assistant tool-call batch (no multi-turn history growth).
+            static_prefix = sent[0]["messages"][:2]
             for idx, body in enumerate(sent):
+                self.assertEqual(body["messages"][:2], static_prefix, f"static prefix changed on request {idx + 1}")
+                assistants = [m for m in body["messages"] if m.get("role") == "assistant"]
+                self.assertLessEqual(len(assistants), 1, f"request {idx + 1} retained multiple assistant turns")
                 for msg in body["messages"][:-1]:
                     content = msg.get("content")
                     if isinstance(content, list):
                         self.assertFalse(
                             any(b.get("type") == "image_url" for b in content if isinstance(b, dict)),
-                            f"request {idx + 1} leaked an image into the cached prefix",
+                            f"request {idx + 1} leaked an image before the trailing user message",
                         )
                 # Trailing ephemeral message carries compact current_observation without raw calibration matrices.
                 tail_text = json.dumps(body["messages"][-1]["content"])
@@ -701,7 +701,7 @@ class ToolContextTests(unittest.TestCase):
 
             for body, expected_ids in zip(
                 sent,
-                ([], ["first"], ["first"], ["first", "left", "right"], ["first", "left", "right", "bad"]),
+                ([], ["first"], ["first"], ["left", "right"], ["bad"]),
                 strict=True,
             ):
                 assistant_ids = [
