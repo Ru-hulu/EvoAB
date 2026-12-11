@@ -18,15 +18,17 @@ from evoab import AgentConfig, Session
 from evoab.agent.client import OpenAIClient
 from evoab.agent.context.tool_turn import (
     build_turn_messages,
+    extract_turn_history_lines,
     format_robot_state_snapshot,
     latest_located_objects,
     latest_robot_state,
+    parse_turn_reflection,
 )
 from evoab.envs.protocol.client import EnvironmentClient
 from evoab.tools.scene.provider import tool_specs
 
 
-def tool_response(*calls):
+def tool_response(*calls, content=None):
     tool_calls = [
         {
             "id": key,
@@ -42,7 +44,7 @@ def tool_response(*calls):
         "model": "fixture",
         "choices": [{
             "index": 0,
-            "message": {"role": "assistant", "content": None, "tool_calls": tool_calls},
+            "message": {"role": "assistant", "content": content, "tool_calls": tool_calls},
             "finish_reason": "tool_calls",
         }],
         "usage": {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110},
@@ -61,7 +63,10 @@ class ToolContextTests(unittest.TestCase):
         receipt = {"role": "tool", "tool_call_id": "latest", "content": "pose"}
         old = {"role": "assistant", "tool_calls": [{"id": "previous"}]}
         before = [task, old, {"role": "tool", "tool_call_id": "previous"}, action, receipt, correction]
-        self.assertEqual(build_turn_messages(initial, before), [task, action, receipt, correction])
+        built = build_turn_messages(initial, before)
+        self.assertEqual(built[0], task)
+        self.assertEqual(built[1], {"role": "user", "content": "Turn history (intent and outcome analysis):\nT1 Intent: Check the pose"})
+        self.assertEqual(built[2:], [action, receipt, correction])
         self.assertEqual(len(before), 6)
 
     def test_robot_state_embodiments_monotonic_update_and_persistence(self):
@@ -875,6 +880,92 @@ class ToolContextTests(unittest.TestCase):
         self.assertTrue(captured[0]["enable_thinking"])
         self.assertTrue(captured[0]["stream"])
         self.assertEqual(captured[0]["stream_options"], {"include_usage": True})
+
+    def test_turn_intent_and_result_history_ordering_cap_and_wire_prefix(self):
+        # Unit checks: labeled Result + Intent, reversed order, bold markdown, plain fallback, and 100-word cap.
+        self.assertEqual(
+            parse_turn_reflection("Result: Grasp missed the rim.\nIntent: Re-locate the bowl rim."),
+            ("Grasp missed the rim.", "Re-locate the bowl rim."),
+        )
+        self.assertEqual(
+            parse_turn_reflection("**Intent:** Move above bowl.\n**Outcome:** Bowl stayed centered."),
+            ("Bowl stayed centered.", "Move above bowl."),
+        )
+        self.assertEqual(parse_turn_reflection("Locate all three bowls first."), (None, "Locate all three bowls first."))
+        long_text = "Intent: " + " ".join(f"w{i}" for i in range(130))
+        _, capped_intent = parse_turn_reflection(long_text)
+        self.assertTrue(capped_intent.endswith("..."))
+        self.assertEqual(len(capped_intent.split()), 100)
+
+        # End-to-end wire check across 3 turns verifying chronological RT0, RR0, RT1, RR1, RT2 and append-only prefix.
+        replies = iter((
+            tool_response(("m0", MOVE), content="Intent: Approach the cup from above."),
+            tool_response(("m1", MOVE), content="Result: Arm reached above the cup cleanly.\nIntent: Descend to grasp height."),
+            tool_response(("end", FINISH), content="Result: Grasp height reached and cup lifted.\nIntent: Finish the task."),
+        ))
+        sent = []
+
+        async def respond(request):
+            sent.append(json.loads(request.content))
+            return next(replies)
+
+        with ExitStack() as stack:
+            root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            wire = EpisodeWire()
+            stack.callback(wire.artifacts.close)
+            sdk = AsyncOpenAI(
+                api_key="fixture",
+                base_url="http://fixture.invalid/v1",
+                max_retries=0,
+                http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+            )
+            stack.enter_context(patch.object(EnvironmentClient, "_request", side_effect=wire.request))
+            stack.enter_context(patch.object(OpenAIClient, "_ensure_sdk", return_value=sdk))
+            session = Session(config(
+                agent=AgentConfig(model="fixture", base_url="http://fixture.invalid/v1", api_key="fixture"),
+                output_dir=root,
+            ))
+            stack.callback(session.close)
+            run = session.start().run_agent()
+            self.assertEqual(run.record["stop_reason"], "completion_claimed")
+            self.assertEqual(len(sent), 3)
+
+            # Turn 0 has no Turn history message yet; system prompt contains the Result/Intent rule.
+            self.assertIn("Result:", sent[0]["messages"][0]["content"])
+            self.assertIn("Intent:", sent[0]["messages"][0]["content"])
+            self.assertFalse(any(
+                isinstance(m.get("content"), str) and m["content"].startswith("Turn history")
+                for m in sent[0]["messages"]
+            ))
+
+            # Turn 1 has msg[2] = Turn history with T0 Intent only.
+            h1 = sent[1]["messages"][2]["content"]
+            self.assertEqual(
+                h1,
+                "Turn history (intent and outcome analysis):\nT0 Intent: Approach the cup from above.",
+            )
+
+            # Turn 2 has msg[2] = Turn history with T0 Intent, T0 Result, T1 Intent,
+            # and h1 is an exact byte-for-byte prefix of h2 for KV prefix caching.
+            h2 = sent[2]["messages"][2]["content"]
+            self.assertEqual(
+                h2,
+                "Turn history (intent and outcome analysis):\n"
+                "T0 Intent: Approach the cup from above.\n"
+                "T0 Result: Arm reached above the cup cleanly.\n"
+                "T1 Intent: Descend to grasp height.",
+            )
+            self.assertTrue(h2.startswith(h1))
+            # Single-turn sliding window still holds only 1 assistant turn per request.
+            self.assertEqual(sum(1 for m in sent[2]["messages"] if m.get("role") == "assistant"), 1)
+
+            # rounds.jsonl persists parsed turn_reflection for each turn.
+            rows = [json.loads(line) for line in (run.session_dir / "agent/rounds.jsonl").read_text().splitlines()]
+            self.assertEqual(rows[0]["turn_reflection"], {"result": None, "intent": "Approach the cup from above."})
+            self.assertEqual(rows[1]["turn_reflection"], {
+                "result": "Arm reached above the cup cleanly.",
+                "intent": "Descend to grasp height.",
+            })
 
 
 if __name__ == "__main__":

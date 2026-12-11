@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Maintain a compact append-only cross-turn intent/outcome history (`T{i} Intent`
+  / `T{i} Result`) alongside the single-turn sliding window:
+  - Added two concise runtime prompt rules (`resources/prompts/runtime/common.md`)
+    instructing the model to emit `Result:` (<= 100 words analyzing whether the
+    previous turn's intent succeeded or why it failed) and `Intent:` (<= 100
+    words stating the current tool call's purpose) in its assistant text.
+  - Added `parse_turn_reflection()`, `extract_turn_history_lines()`, and
+    `turn_history_message()` in `evoab/agent/context/tool_turn.py`, inserting
+    the strictly append-only chronological `Turn history` message between the
+    static `[system, user0]` prefix and the latest tool-call turn so growing
+    history remains prefix-cache friendly while keeping full raw receipts out
+    of the window.
+
 - Consolidate per-turn dynamic state and images into a single trailing user
   message while keeping the single-turn sliding window and adding
   `--extra-body` / streaming support:
