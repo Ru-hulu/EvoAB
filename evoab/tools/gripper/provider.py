@@ -153,7 +153,7 @@ class GripperTools(ToolProvider):
             "- `move` takes `[x, y, z, roll, pitch, yaw]` (metres, XYZ radians) at each arm's `control_frame` and preserves the previous gripper command.\n"
             "- Use `set_gripper` to open, close, or set a target gap while holding arm poses; do not copy measured opening back into `set_gripper` to hold a grasp.\n"
             "- `state` reports `control_pose` as `position` + `wxyz` quaternion; pose arrival or `opening_stalled` does not prove object attachment.\n"
-            "- `move` and `set_gripper` omit camera calibration; fresh camera images and calibration arrive in `current_observation` each turn."
+            "- `move` and `set_gripper` omit camera calibration; fresh camera images arrive in `current_observation` each turn."
         ), source="tools/gripper"),)
 
     def get_tools(self):

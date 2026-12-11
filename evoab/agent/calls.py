@@ -88,7 +88,7 @@ class ImageInbox:
         if not self.pending:
             return []
         blocks, self.pending = self.pending, []
-        return [{"role": "user", "content": [{"type": "text", "text": "Images returned by the previous tool calls:"}, *blocks]}]
+        return blocks
 
 
 def openai_tool_schemas(executor: ToolExecutor) -> list[dict[str, Any]]:

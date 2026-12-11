@@ -47,6 +47,20 @@ def _assistant_tool_message(completion: Completion) -> dict[str, Any]:
     return message
 
 
+def _scrub_message(message: dict[str, Any]) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "role": message.get("role"),
+        "content": scrub_content(message.get("content")),
+    }
+    if message.get("name"):
+        item["name"] = message["name"]
+    if message.get("tool_call_id"):
+        item["tool_call_id"] = message["tool_call_id"]
+    if message.get("tool_calls"):
+        item["tool_calls"] = message["tool_calls"]
+    return item
+
+
 def _append_round(path: Path, record: dict[str, Any]) -> None:
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
@@ -69,6 +83,7 @@ class NativeAgent:
             "reasoning_effort": getattr(args, "reasoning_effort", None),
             "temperature": getattr(args, "temperature", None),
             "max_tokens": getattr(args, "max_tokens", None),
+            "extra_body": getattr(args, "extra_body", None),
         }
 
     def __init__(
@@ -81,6 +96,7 @@ class NativeAgent:
         reasoning_effort: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        extra_body: dict[str, Any] | None = None,
         role: str = "main",
     ) -> None:
         self.model = model
@@ -90,6 +106,7 @@ class NativeAgent:
         self.reasoning_effort = reasoning_effort
         self.temperature = temperature
         self.max_tokens = max_tokens
+        self.extra_body = dict(extra_body) if extra_body else None
         self.role = role
 
     def close(self) -> None:
@@ -103,6 +120,7 @@ class NativeAgent:
             reasoning_effort=self.reasoning_effort,
             temperature=self.temperature,
             max_tokens=self.max_tokens,
+            extra_body=self.extra_body,
             control=self.control,
         )
 
@@ -145,7 +163,6 @@ class NativeAgent:
         inbox = ImageInbox(suppress_tools=suppress)
         openai_tools = openai_tool_schemas(executor)
         turn_context = ToolTurnContext(
-            initial_messages,
             arm_control_frames=arm_control_frames(environment),
             initial_robot_state=initial_robot_state,
             current_robot_state=current_robot_state,
@@ -164,13 +181,12 @@ class NativeAgent:
                     iter_started = time.time()
                     iter_clock = time.perf_counter()
 
-                    drained = inbox.drain()
-                    if drained:
-                        messages.extend(drained)
-
-                    window = await turn_context.prepare_messages(messages)
+                    pending_images = inbox.drain()
+                    window = await turn_context.prepare_messages(messages, pending_image_blocks=pending_images)
                     new_inputs = messages[seen:]
                     seen = len(messages)
+                    ephemeral_user = scrub_content(window[-1].get("content")) if len(window) > len(messages) else None
+                    context_meta = {"prefix_messages": len(messages), "sent_messages": len(window)}
 
                     completion = await client.chat(window, tools=openai_tools)
                     # Never dispatch a physical action if the episode stopped while awaiting the model.
@@ -191,7 +207,9 @@ class NativeAgent:
                                 "llm_s": completion.latency_s,
                                 "tool_s": 0.0,
                             },
-                            "input": [{"role": m.get("role"), "name": m.get("name"), "content": scrub_content(m.get("content"))} for m in new_inputs],
+                            "context": context_meta,
+                            "input": [_scrub_message(m) for m in new_inputs],
+                            "ephemeral_user": ephemeral_user,
                             "content": completion.content or None,
                             "reasoning": completion.reasoning or None,
                             "finish_reason": completion.finish_reason,
@@ -212,7 +230,9 @@ class NativeAgent:
                                 "llm_s": completion.latency_s,
                                 "tool_s": 0.0,
                             },
-                            "input": [{"role": m.get("role"), "name": m.get("name"), "content": scrub_content(m.get("content"))} for m in new_inputs],
+                            "context": context_meta,
+                            "input": [_scrub_message(m) for m in new_inputs],
+                            "ephemeral_user": ephemeral_user,
                             "content": completion.content or None,
                             "reasoning": completion.reasoning or None,
                             "finish_reason": completion.finish_reason,
@@ -280,7 +300,9 @@ class NativeAgent:
                             "llm_s": completion.latency_s,
                             "tool_s": round(max(0.0, end_clock - tools_clock), 4),
                         },
-                        "input": [{"role": m.get("role"), "name": m.get("name"), "content": scrub_content(m.get("content"))} for m in new_inputs],
+                        "context": context_meta,
+                        "input": [_scrub_message(m) for m in new_inputs],
+                        "ephemeral_user": ephemeral_user,
                         "content": completion.content or None,
                         "reasoning": completion.reasoning or None,
                         "finish_reason": completion.finish_reason,

@@ -106,6 +106,8 @@ def build_parser(integration_spec=None) -> argparse.ArgumentParser:
                        default=None, help="Reasoning effort passed to the model")
     agent.add_argument("--temperature", type=float, default=None, help="Sampling temperature")
     agent.add_argument("--max-tokens", type=_positive, default=None, help="Maximum completion tokens per turn")
+    agent.add_argument("--extra-body", default=None,
+                       help="Extra JSON object merged into Chat Completions requests (default: $EVOAB_EXTRA_BODY)")
     agent.add_argument("--max-turns", type=_nonnegative, default=0,
                        help="Maximum agent turns (0 = until episode ends)")
     agent.add_argument("--depth", action=argparse.BooleanOptionalAction, default=None,

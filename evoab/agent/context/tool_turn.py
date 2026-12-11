@@ -491,33 +491,53 @@ def latest_located_objects(messages: list[Message], *, max_objects: int = MAX_LO
     return objects
 
 
-def maintained_state_message(
-    robot_state: Mapping[str, Any] | None,
+def turn_ephemeral_message(
+    *,
+    robot_state: Mapping[str, Any] | None = None,
     located_objects: Mapping[str, Mapping[str, Any]] | None = None,
+    pending_image_blocks: Sequence[Mapping[str, Any]] = (),
+    observation: tuple[Mapping[str, Any], Sequence[Any]] | None = None,
 ) -> Message | None:
-    """Encode the maintained robot_state and located_objects slots into one user message."""
-    payload: dict[str, Any] = {}
+    """Build one trailing user message carrying all per-turn dynamic state and images."""
+    from evoab.agent.calls import build_image_content_blocks, encode_model_image
+
+    blocks: list[dict[str, Any]] = []
+    state_payload: dict[str, Any] = {}
     if robot_state is not None:
-        payload["robot_state"] = dict(robot_state)
+        state_payload["robot_state"] = dict(robot_state)
     if located_objects:
-        payload["located_objects"] = {key: dict(value) for key, value in located_objects.items()}
-    if not payload:
+        state_payload["located_objects"] = {key: dict(value) for key, value in located_objects.items()}
+    if state_payload:
+        blocks.append({"type": "text", "text": json.dumps(state_payload, ensure_ascii=False)})
+    if pending_image_blocks:
+        blocks.append({"type": "text", "text": "Images returned by the previous tool calls:"})
+        blocks.extend(dict(block) for block in pending_image_blocks)
+    if observation is not None:
+        metadata, images = observation
+        snapshot_id = metadata.get("snapshot_id")
+        blocks.append({"type": "text", "text": json.dumps({"current_observation": dict(metadata)}, ensure_ascii=False)})
+        for image in images:
+            data, mime = encode_model_image(image.data, image.mime_type)
+            caption = image.caption or (
+                f"(current view: {image.name or 'camera'}, snapshot_id={snapshot_id})"
+                if snapshot_id else f"(current view: {image.name or 'camera'})"
+            )
+            blocks += build_image_content_blocks(data, mime, image.name or "image", caption)
+    if not blocks:
         return None
-    return {
-        "role": "user",
-        "content": json.dumps(payload, ensure_ascii=False),
-    }
+    return {"role": "user", "content": blocks}
 
 
-def latest_tool_turn(
-    initial: list[Message],
+def build_turn_messages(
     messages: list[Message],
     *,
     arm_control_frames: Mapping[str, str] | None = None,
     initial_robot_state: Mapping[str, Any] | None = None,
     current_robot_state: Mapping[str, Any] | None = None,
+    pending_image_blocks: Sequence[Mapping[str, Any]] = (),
+    observation: tuple[Mapping[str, Any], Sequence[Any]] | None = None,
 ) -> list[Message]:
-    """Keep the fixed prompt, maintained state slots, and newest tool-call batch."""
+    """Keep the append-only text prefix immutable and place per-turn state/images in one trailing user message."""
     state = latest_robot_state(
         messages,
         arm_control_frames=arm_control_frames,
@@ -525,62 +545,45 @@ def latest_tool_turn(
         current_state=current_robot_state,
     )
     objects = latest_located_objects(messages)
-    slot = maintained_state_message(state, objects)
-    prefix = [*initial, slot] if slot is not None else list(initial)
-    for index in range(len(messages) - 1, -1, -1):
-        message = messages[index]
-        if message.get("role") == "assistant" and message.get("tool_calls"):
-            return [*prefix, *messages[index:]]
-    return [*prefix, *messages[len(initial):]] if slot is not None else messages
-
-
-def turn_observation_message(metadata: Mapping[str, Any], images: Sequence[Any]) -> Message:
-    """Build one user message carrying the current turn's frozen observation metadata and RGB images."""
-    from evoab.agent.calls import build_image_content_blocks, encode_model_image
-
-    snapshot_id = metadata.get("snapshot_id")
-    blocks: list[dict[str, Any]] = [
-        {"type": "text", "text": json.dumps({"current_observation": dict(metadata)}, ensure_ascii=False)},
-    ]
-    for image in images:
-        data, mime = encode_model_image(image.data, image.mime_type)
-        caption = image.caption or (
-            f"(current view: {image.name or 'camera'}, snapshot_id={snapshot_id})"
-            if snapshot_id else f"(current view: {image.name or 'camera'})"
-        )
-        blocks += build_image_content_blocks(data, mime, image.name or "image", caption)
-    return {"role": "user", "content": blocks}
+    ephemeral = turn_ephemeral_message(
+        robot_state=state,
+        located_objects=objects,
+        pending_image_blocks=pending_image_blocks,
+        observation=observation,
+    )
+    return [*messages, ephemeral] if ephemeral is not None else list(messages)
 
 
 class ToolTurnContext:
-    """Project the maintained state slots, latest tool batch, and fresh observation for each request."""
+    """Assemble prefix-cache-friendly turn messages: immutable text prefix + one trailing ephemeral user message."""
 
     def __init__(
         self,
-        initial: list[Message],
         *,
         arm_control_frames: Mapping[str, str] | None = None,
         initial_robot_state: Mapping[str, Any] | None = None,
         current_robot_state: Mapping[str, Any] | None = None,
         observation_provider: Callable[[], tuple[dict[str, Any], list[Any]] | None] | None = None,
     ) -> None:
-        self.initial_messages = initial
         self.arm_control_frames = dict(arm_control_frames or {})
         self.initial_robot_state = dict(initial_robot_state) if _is_pose_snapshot(initial_robot_state) else None
         self.current_robot_state = dict(current_robot_state) if _is_pose_snapshot(current_robot_state) else None
         self.observation_provider = observation_provider
 
-    async def prepare_messages(self, messages: list[Message]) -> list[Message]:
-        window = latest_tool_turn(
-            self.initial_messages,
+    async def prepare_messages(
+        self,
+        messages: list[Message],
+        *,
+        pending_image_blocks: Sequence[Mapping[str, Any]] = (),
+    ) -> list[Message]:
+        observation = None
+        if self.observation_provider is not None:
+            observation = await asyncio.to_thread(self.observation_provider)
+        return build_turn_messages(
             messages,
             arm_control_frames=self.arm_control_frames,
             initial_robot_state=self.initial_robot_state,
             current_robot_state=self.current_robot_state,
+            pending_image_blocks=pending_image_blocks,
+            observation=observation,
         )
-        if self.observation_provider is not None:
-            provided = await asyncio.to_thread(self.observation_provider)
-            if provided is not None:
-                obs_metadata, obs_images = provided
-                window = [*window, turn_observation_message(obs_metadata, obs_images)]
-        return window
