@@ -231,10 +231,11 @@ class ToolContextTests(unittest.TestCase):
         self.assertEqual(humanoid_state["torso"], {"lift_m": 0.15, "pitch_rad": 0.05, "yaw_rad": 0.0})
 
     def test_located_objects_add_update_anti_rollback_and_schema(self):
-        # Schema requires target when segmentation is unavailable and keeps it optional when segment is enabled.
+        # Schema exposes both target and batched targets with reuse guidance.
         pixels_only = next(s for s in tool_specs(["head"], segmentation_enabled=False) if s.name == "locate")
         self.assertIn("target", pixels_only.input_schema["properties"])
-        self.assertIn("target", pixels_only.input_schema["required"])
+        self.assertIn("targets", pixels_only.input_schema["properties"])
+        self.assertIn("reuse", pixels_only.input_schema["properties"]["target"]["description"].lower())
         with_seg = next(s for s in tool_specs(["head"], segmentation_enabled=True) if s.name == "locate")
         self.assertIn("target", with_seg.input_schema["properties"])
         self.assertNotIn("target", with_seg.input_schema["required"])
@@ -337,15 +338,16 @@ class ToolContextTests(unittest.TestCase):
         self.assertIn("located_objects", maintained)
         objs = maintained["located_objects"]
         self.assertEqual(set(objs), {"mint green scissors", "baseball", "red cap"})
-        # Object A was updated in place to step 12, unaffected by stale step-0 or unmatched segment.
+        # Object A was updated in place to step 12, compact (no snapshot_id/bounds_m/points_m).
         self.assertEqual(objs["mint green scissors"]["state_version"], 12)
         self.assertEqual(objs["mint green scissors"]["position_m"], [0.394, -0.021, 0.875])
+        self.assertNotIn("snapshot_id", objs["mint green scissors"])
+        self.assertNotIn("bounds_m", objs["mint green scissors"])
+        self.assertNotIn("points_m", objs["mint green scissors"])
         # Object B preserved intact.
-        self.assertEqual(objs["baseball"]["method"], "triangulate")
         self.assertEqual(objs["baseball"]["cameras"], ["head", "right_wrist"])
         self.assertEqual(objs["baseball"]["position_m"], [0.15, 0.02, 0.80])
-        # Object C (2D-only segment) preserved with image frame.
-        self.assertEqual(objs["red cap"]["frame"], "image")
+        # Object C (2D-only segment) preserved with box_xyxy.
         self.assertEqual(objs["red cap"]["box_xyxy"], [10, 20, 80, 90])
 
         # Unversioned locate payload must NEVER overwrite an already-versioned key.
@@ -723,6 +725,78 @@ class ToolContextTests(unittest.TestCase):
         urls = [b["image_url"]["url"] for b in drained[0]["content"] if b.get("type") == "image_url"]
         self.assertEqual(len(urls), 1)
         self.assertTrue(urls[0].startswith("data:image/jpeg;base64,"))
+
+    def test_lean_context_contracts(self):
+        from evoab.agent.context.prompt import environment_for_model
+        from evoab.envs.protocol.contracts import ArmDescription, CameraDescription, EnvironmentDescription
+        from evoab.tools.presentation import feedback_for_model, state_for_model
+
+        desc = EnvironmentDescription(
+            arms=[
+                ArmDescription(name="left", control_frame="grasp", grasp_site_description="shared grasp desc", rotation_radius_m=0.14933744187242529),
+                ArmDescription(name="right", control_frame="grasp", grasp_site_description="shared grasp desc", rotation_radius_m=0.14933744187242529),
+            ],
+            cameras=[CameraDescription(name="head", role="scene", has_depth=True, has_calibration=True)],
+            control_frequency_hz=25.0,
+            max_episode_steps=800,
+            metadata={
+                "artifacts": {"robot_calibration": {"sha256": "abc"}},
+                "robot_resources": [{"name": "robot_manual"}],
+                "layout_sha256": "deadbeef",
+                "physics_per_tick": 10,
+                "image_recording_stride": 10,
+                "workspace_bounds": [[-1.0, -0.8, 0.5], [1.0, 0.8, 1.3]],
+                "gripper_opening_models": {
+                    "left": {"min_opening_m": 0.00081, "max_opening_m": 0.08881, "command_offset_m": -0.019},
+                    "right": {"min_opening_m": 0.00081, "max_opening_m": 0.08881, "command_offset_m": -0.019},
+                },
+            },
+        )
+        env_json = json.loads(environment_for_model(desc))
+        self.assertEqual(env_json["grasp_site_description"], "shared grasp desc")
+        self.assertNotIn("grasp_site_description", env_json["arms"][0])
+        self.assertEqual(env_json["arms"][0]["gripper_opening_range_m"], [0.00081, 0.08881])
+        for stripped in ("artifacts", "robot_resources", "layout_sha256", "physics_per_tick", "image_recording_stride", "max_episode_steps"):
+            self.assertNotIn(stripped, env_json)
+
+        fb = feedback_for_model({
+            "targets_reached": False, "stop_reason": "planning_rejected", "steps_executed": 0,
+            "ik_statistics": {"solver_calls": 99}, "motion_parameters": {"max_step_m": 0.04},
+            "goal_recovery": {
+                "arm": "left", "found": False,
+                "trigger": {"reason": "ik_candidate_rejected", "arms": {"left": {"recovery": {"seed_budget": 128}}}},
+                "diagnostics": {"reason": "no_feasible_goal", "constraint_evaluations": 4795,
+                                "nearest_feasible_pose": {"pose": [0.1, 0.2, 0.3, 0.0, 1.57, 0.0]}},
+            },
+            "stop_evidence": {"reason": "ik_candidate_rejected", "arm": "left",
+                              "nearest_feasible_pose": {"pose": [0.1, 0.2, 0.3, 0.0, 1.57, 0.0]}},
+        })
+        self.assertNotIn("ik_statistics", fb)
+        self.assertNotIn("motion_parameters", fb)
+        self.assertNotIn("constraint_evaluations", json.dumps(fb))
+        self.assertEqual(fb["goal_recovery"]["nearest_feasible_pose"]["pose"], [0.1, 0.2, 0.3, 0.0, 1.57, 0.0])
+        self.assertNotIn("nearest_feasible_pose", fb["stop_evidence"])
+
+        st = state_for_model({
+            "arms": {"left": {"control_pose": {"position": [0.0, 0.0, 0.0], "quaternion": [1.0, 0.0, 0.0, 0.0]},
+                              "joints": [0.0], "gripper": 1.0, "gripper_command": 1.0,
+                              "metadata": {"gripper_opening_m": 0.088, "T_world_from_root": [[1, 0, 0, 0]]}}},
+            "metadata": {},
+        })
+        self.assertNotIn("T_world_from_root", st["arms"]["left"]["metadata"])
+
+        # Recency cap keeps the 12 newest distinct keys when a model invents too many names.
+        many = [
+            {"role": "tool", "tool_call_id": f"c{i}", "name": "locate", "content": json.dumps({
+                "call_ok": True, "method": "pixels", "camera": "head", "target": f"obj_{i}", "state_version": i,
+                "geometry": {"valid_count": 1, "median_xyz": [float(i), 0.0, 0.5]},
+            })}
+            for i in range(15)
+        ]
+        capped = latest_located_objects(many)
+        self.assertEqual(len(capped), 12)
+        self.assertEqual(list(capped.keys())[0], "obj_3")
+        self.assertEqual(list(capped.keys())[-1], "obj_14")
 
 
 if __name__ == "__main__":

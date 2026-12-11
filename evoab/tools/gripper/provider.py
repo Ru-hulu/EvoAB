@@ -14,8 +14,7 @@ from evoab.tools.toolkit import ActionOutcome, ToolOutput, ToolProvider, ToolSpe
 from evoab.tools.gripper.contracts import MotionParameters, MoveRequest, StationaryRequest, motion_parameters
 from evoab.tools.gripper.opening import native_opening, normalized_opening_tolerance
 from evoab.tools.gripper.motion import ClientPrimitiveBackend, MotionExecutor, motion_execution, nominal_pose_path
-from evoab.tools.presentation import round_physical, state_for_model
-from evoab.tools.scene.perception import snapshot_images, snapshot_metadata
+from evoab.tools.presentation import feedback_for_model, state_for_model
 
 POSE6 = {"type": "array", "items": {"type": "number"}, "minItems": 6, "maxItems": 6,
          "description": "Absolute world grasp-site [x,y,z,roll,pitch,yaw]; metres and fixed-axis XYZ radians, R=Rz(yaw)@Ry(pitch)@Rx(roll)."}
@@ -124,14 +123,14 @@ def tool_specs(arms, *, opening_models=None, parameters: MotionParameters | None
             "Move one or more arms to specified end-effector poses, or hold all arms in place. Never changes gripper commands: every arm retains its previous gripper drive intent (use set_gripper to open, close, or change gripper opening). "
             "Unlisted arms hold their measured pose. To hold all arms in place, omit targets. "
             "Pose goals use [x,y,z,roll,pitch,yaw] in metres and fixed-axis XYZ radians (R=Rz(yaw)@Ry(pitch)@Rx(roll)). All six values are required for every arm target. "
-            f"The embodiment sets interpolation distance ({parameters.max_step_m:g}m). Optional tolerance sets final arrival accuracy around the original pose goal without changing interpolation. {waypoint_recovery}Position and orientation interpolate together; one goal does not express 'move then rotate'. Use separate calls and inspect completed feedback before dependent actions. {rotation_budget}These are target bounds, not collision guarantees. Target list order is not a sequence. Inspect feedback.pose_reached, targets_reached, steps_executed and stop_reason. Pose arrival is not object contact. Returns state, feedback, snapshot_id and final RGB images from the first scene camera and participating arms' wrists when available." + path,
+            f"The embodiment sets interpolation distance ({parameters.max_step_m:g}m). Optional tolerance sets final arrival accuracy around the original pose goal without changing interpolation. {waypoint_recovery}Position and orientation interpolate together; one goal does not express 'move then rotate'. Use separate calls and inspect completed feedback before dependent actions. {rotation_budget}These are target bounds, not collision guarantees. Target list order is not a sequence. Inspect feedback.pose_reached, targets_reached, steps_executed and stop_reason. Pose arrival is not object contact. Returns state and compact feedback; fresh camera views arrive in the next turn's current_observation." + path,
             schema({"targets": move_targets, "max_steps": move_budget, "tolerance": tolerance, **(body_fields or {})})),
         ToolSpec(SET_GRIPPER,
             "Operate one or more grippers while holding all arms at their measured poses. Never moves arm poses (use move for pose goals). "
             "Set gripper to 'close' to grasp (maintains full closing drive even if an object stops the fingers before closing fully) or 'open' to release"
             + (", or supply gripper_opening_m in metres for a specific pad gap." if opening_models else ", or supply a normalized 0-1 opening.")
             + " Unlisted arms retain their previous gripper command. "
-            f"max_steps sets the step budget (1-40, default 24). Finishes early with stop_reason=opening_reached once every requested opening is within tolerance, or stop_reason=opening_stalled once every remaining gripper stops making opening progress across the stall window; otherwise returns stop_reason=max_steps. {tracking}{after_arrival} Inspect per-arm opening_reached, opening_status, steps_executed and stop_reason. opening_stalled is not guaranteed object attachment and opening_unavailable is not target completion. Returns state, feedback, snapshot_id and final RGB images from the first scene camera and participating arms' wrists when available.",
+            f"max_steps sets the step budget (1-40, default 24). Finishes early with stop_reason=opening_reached once every requested opening is within tolerance, or stop_reason=opening_stalled once every remaining gripper stops making opening progress across the stall window; otherwise returns stop_reason=max_steps. {tracking}{after_arrival} Inspect per-arm opening_reached, opening_status, steps_executed and stop_reason. opening_stalled is not guaranteed object attachment and opening_unavailable is not target completion. Returns state and compact feedback; fresh camera views arrive in the next turn's current_observation.",
             schema({"targets": gripper_targets, "max_steps": gripper_budget}, ("targets",))),
     ]
 
@@ -149,19 +148,12 @@ class GripperTools(ToolProvider):
 
     @property
     def prompt_contributions(self):
-        names = self.names
         return (PromptContribution(system=(
-            "Gripper operation labels (not fixed callable names): " + ", ".join(names) + ". "
-            "Tool schemas define parameters, defaults, limits and returned evidence. "
-            "Read each arm's control_frame and grasp_site_description in the environment description. "
-            "call_ok reports call validity, not motion or object success. "
-            "Direct feedback reports the whole call: steps_executed counts accepted control commands; executed_native_steps counts environment steps. "
-            "Read state.native_steps and state.ended for episode progress. "
-            "Environment state uses arms[arm].control_pose, joints, gripper (normalized measured opening) and gripper_command (complete normalized drive intent, retained across accepted actions). "
-            "When metric calibration is available, arm metadata.gripper_opening_m is the actual signed pad gap in metres; gripper_target_opening_m describes the retained intent, and gripper_applied_target_opening_m describes the native slew-limited target. "
-            "To preserve grip, call move without calling set_gripper; copying measured opening into set_gripper changes the command. "
-            "control_pose and feedback.actual_position measure the registered grasp site. State control_pose keeps its position and wxyz quaternion; move inputs and feedback.arms[arm].target_pose/actual_pose use six values in metres and XYZ radians. Grasp-site arrival does not establish object attachment. "
-            "Direct action snapshot_id identifies the returned RGB observation. camera_calibration contains same-frame intrinsic_K and T_world_from_optical for calibrated cameras; disabled or unsupported cameras have no metric calibration. An artifact_error means observation delivery failed, not that acknowledged motion failed; do not repeat an action to recover its images."
+            "Motion & gripper notes:\n"
+            "- `move` takes `[x, y, z, roll, pitch, yaw]` (metres, XYZ radians) at each arm's `control_frame` and preserves the previous gripper command.\n"
+            "- Use `set_gripper` to open, close, or set a target gap while holding arm poses; do not copy measured opening back into `set_gripper` to hold a grasp.\n"
+            "- `state` reports `control_pose` as `position` + `wxyz` quaternion; pose arrival or `opening_stalled` does not prove object attachment.\n"
+            "- `move` and `set_gripper` omit camera calibration; fresh camera images and calibration arrive in `current_observation` each turn."
         ), source="tools/gripper"),)
 
     def get_tools(self):
@@ -245,28 +237,15 @@ class GripperTools(ToolProvider):
                              operator_required=bool(facts.get("requires_operator_recovery")))
 
     def action_output(self, reply, *, cameras=None, facts=None):
+        del cameras
         self.episode.publish(reply)
-        image_error = None
-        image_metadata = {}
         snapshot = reply.snapshot
-        try:
-            if cameras != [] and self.episode.description.environment.cameras:
-                snapshot = self.episode.observation(cameras)
-            images = [] if snapshot is None or cameras == [] else snapshot_images(
-                self.episode.env, snapshot, cameras, mirror=self.episode.artifact_mirror
-            )
-            if images:
-                image_metadata = snapshot_metadata(snapshot, [image.name for image in images],
-                                                   mirror=self.episode.artifact_mirror)
-        except Exception as error:  # noqa: BLE001 - image transport must not replay acknowledged physical work.
-            images = []
-            image_error = f"{type(error).__name__}: {error}"
-        return ToolOutput(extra={"state": state_for_model(self.episode.state.model_dump(mode="json")),
-            "feedback": round_physical(reply.feedback),
-            **({"artifact_error": error} if (error := reply.artifact_error or image_error) else {}),
-            "snapshot_id": None if snapshot is None else snapshot["snapshot_id"],
-            **image_metadata, "image_cameras": [image.name for image in images]}, images=images,
-            action=self.action_outcome(reply.feedback, facts=facts))
+        return ToolOutput(extra={
+            "state": state_for_model(self.episode.state.model_dump(mode="json")),
+            "feedback": feedback_for_model(reply.feedback),
+            **({"artifact_error": error} if (error := reply.artifact_error) else {}),
+            **({"snapshot_id": snapshot["snapshot_id"]} if isinstance(snapshot, dict) and snapshot.get("snapshot_id") else {}),
+        }, action=self.action_outcome(reply.feedback, facts=facts))
 
     def _run_motion_program(self, request, method, *, cameras=None, opening_feedback=None):
         """Run a model-level action by composing primitive service requests.

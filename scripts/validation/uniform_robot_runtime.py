@@ -783,15 +783,15 @@ class UniformRobotRuntimeTests(unittest.TestCase):
                 )
                 self.assertTrue(good.extra["kinematically_feasible"])
 
-                # 3. move executes over HTTP v4, reaches goal, confirms stop, and delivers RGB image.
+                # 3. move executes over HTTP v4, reaches goal, confirms stop, and omits redundant camera calibration.
                 result = tools.move(targets=[{"arm": "left", "pose": [0.38, 0.2, 0.4, 0.0, 0.0, 0.0]}])
                 self.assertTrue(result.success)
                 self.assertTrue(result.extra["feedback"]["pose_reached"])
                 self.assertEqual(result.extra["feedback"]["stop_reason"], "pose_reached")
                 self.assertTrue(result.action.complete)
                 self.assertTrue(result.action.stopped)
-                self.assertEqual(result.extra["image_cameras"], ["scene"])
-                self.assertEqual(len(result.images), 1)
+                self.assertNotIn("camera_calibration", result.extra)
+                self.assertEqual(result.images, [])
                 self.assertEqual(episode.state.native_steps, 2)
 
                 # 4. finish over HTTP v4 parks/holds hardware and returns task_success=None.

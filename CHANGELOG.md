@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- Slim model-facing prompts, environment descriptions, `located_objects`, and
+  motion tool receipts to remove context clutter:
+  - Compacted `environment_for_model()` to omit internal service/artifact
+    metadata (`artifacts`, `robot_resources`, `layout_sha256`,
+    `physics_per_tick`, `image_recording_stride`, internal solver flags),
+    deduplicate identical multi-arm `grasp_site_description`, and report
+    compact `gripper_opening_range_m`.
+  - Replaced verbose scene/gripper prompt walls with concise bullet notes,
+    trimmed `resources/prompts/runtime/common.md` to 7 core rules, removed 7
+    redundant runtime engineering prompt files (`process_control.md`,
+    `batch.md`, `resource_*.md`, `return_immediate.md`, `storage_access.md`,
+    `tool_calling.md`), and stopped injecting unreadable local
+    `robot_resources` file paths into the initial user prompt and scene tool
+    receipts.
+  - Added explicit canonical target-name reuse guidance on `locate` (preventing
+    numbered `_2`/`_3`/`_now` key proliferation), compacted `located_objects`
+    entries (dropping 64-char `snapshot_id`, `bounds_m`, and `points_m` in
+    favor of `position_m` + `z_range_m`), and added a 12-object recency cap.
+  - Removed duplicate `camera_calibration` and redundant per-action image
+    fetching from `move` and `set_gripper` receipts (relying on per-turn
+    `current_observation`), stripped static `T_world_from_root` from
+    `state_for_model()`, and added `feedback_for_model()` to strip internal IK
+    solver counters while preserving `nearest_feasible_pose` and stopping
+    evidence.
+
 - Make `set_gripper` goal-driven with a step-budget fallback (matching `move`):
   - Raised default `set_gripper` `max_steps` from `6` to `24` (`1–40`).
   - `MotionExecutor._stationary` and `_stationary_wholepath` now stop early with

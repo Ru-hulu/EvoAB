@@ -202,10 +202,6 @@ def assemble_session(args, *, control: EpisodeControl | None = None) -> SessionA
         def build_prompt(task: str):
             context = replace(prompt_context, task=task)
             base_prompt = prompt_builder(context)
-            if references:
-                base_prompt = base_prompt.append(user=(
-                    "Robot reference resources (read-only exact paths; use native file tools when needed):\n"
-                    + json.dumps(references, allow_nan=False)))
             if initial_metadata is not None:
                 from evoab.tools.presentation import round_physical, state_for_model
                 model_metadata = round_physical({

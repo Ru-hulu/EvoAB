@@ -16,7 +16,11 @@ PIXEL = schema({
 }, ("x_px", "y_px"))
 PIXEL_TARGET = schema({
     "target": {"type": "string", "minLength": 1,
-               "description": "Short name of the object or feature to add or update in located_objects."},
+               "description": (
+                   "Short canonical name of the object or feature in located_objects. "
+                   "Reuse the existing key when re-localizing the same object (never append _2, _3, or _now suffixes); "
+                   "only create a new name for a distinct object."
+               )},
     "points": {"type": "array", "items": PIXEL, "minItems": 1, "maxItems": 4},
 }, ("target", "points"))
 NAMES = ("view_env_state", "capture_scene", "locate", "get_robot_status")
@@ -135,8 +139,10 @@ def tool_specs(cameras, *, segmentation_enabled=True, depth_cameras=None, calibr
             "type": "string",
             "minLength": 1,
             "description": (
-                "Short name of the object or feature being localized (for example 'mint green scissors'). "
-                "Reuse the same name on later calls to update its maintained world position in context."
+                "Short canonical name of the object or feature being localized (e.g. 'left_bowl'). "
+                "Always reuse the existing key in located_objects when re-localizing the same object "
+                "(updates in place; never add numbered suffixes like _2, _3, or _now). "
+                "Only introduce a new name for a distinct object."
             ),
         }
         descriptions.append(
@@ -208,30 +214,20 @@ class SceneTools(ToolProvider):
         specs = self._specs()
         methods = next((spec.input_schema["properties"]["method"]["enum"]
                         for spec in specs if spec.name == "locate"), [])
-        method_description = ", ".join(methods)
-        if "pixels" in methods and "triangulate" not in methods:
-            method_description = "segment and pixels" if "segment" in methods else "pixels only; segmentation is unavailable"
+        method_note = (
+            f"Available `locate` methods: {', '.join(methods)}."
+            if methods else "3D `locate` is unavailable in this session."
+        )
         return (PromptContribution(system=(
-            "Scene operation labels (not fixed callable names): " + ", ".join(spec.name for spec in specs) + ". "
-            + (f"Available locate methods: {method_description}. " if methods else "Feature localization is unavailable. ")
-            + "See the tool schema for arguments and result fields. "
-            "Snapshots are immutable historical measurements, not promises that objects remain in those locations."
+            "Scene & perception notes:\n"
+            f"- {method_note} Omit `snapshot_id` to use this turn's `current_observation`.\n"
+            "- Reuse existing target names in `located_objects` when re-localizing the same object "
+            "(updates in place; never add `_2`/`_3`/`_now` suffixes). Only create a new name for a distinct object."
         ), source="tools/scene"),)
 
     def get_tools(self):
         return bind_tools(self._specs(), provider_id=self.provider_id,
                           handlers={name: getattr(self, name) for name in NAMES}, invoke=self.episode.invoke)
-
-    def robot_reference(self):
-        metadata = self.episode.description.environment.metadata
-        ref = metadata.get("artifacts", {}).get("robot_calibration")
-        resources = self.episode.robot_resources()
-        result = {"robot_resources": resources} if resources else {}
-        if ref is None:
-            return result
-        return {**result, "robot_calibration_path": str(self.episode.artifact_mirror.local_path(ref)),
-                "robot_calibration_sha256": ref["sha256"],
-                "robot_manual": metadata["robot_manual"]}
 
     def view_env_state(self, step=-1, cameras=None):
         manifest = self.episode.env.record(step)
@@ -241,8 +237,8 @@ class SceneTools(ToolProvider):
             "state": state_for_model(manifest["state"]), "state_version": manifest["state_version"],
             "step": manifest["state"]["native_steps"], "snapshot_id": manifest["snapshot_id"],
             "image_cameras": [image.name for image in images],
-            **snapshot_metadata(manifest, [image.name for image in images], mirror=self.episode.artifact_mirror),
-            **self.robot_reference()}, images=images)
+            **snapshot_metadata(manifest, [image.name for image in images], mirror=self.episode.artifact_mirror)},
+            images=images)
 
     def capture_scene(self, cameras=None):
         manifest = self.episode.env.capture(CaptureRequest(cameras=cameras))
@@ -250,8 +246,8 @@ class SceneTools(ToolProvider):
         return ToolOutput(extra={"snapshot_id": manifest["snapshot_id"],
             "state_version": manifest["state_version"], "state": state_for_model(manifest["state"]),
             "cameras": list(manifest["cameras"]), "image_cameras": [image.name for image in images],
-            **snapshot_metadata(manifest, [image.name for image in images], mirror=self.episode.artifact_mirror),
-            **self.robot_reference()}, images=images)
+            **snapshot_metadata(manifest, [image.name for image in images], mirror=self.episode.artifact_mirror)},
+            images=images)
 
     def get_robot_status(self):
         measurement = self.episode.env.measure_state()
