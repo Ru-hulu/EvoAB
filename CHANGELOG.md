@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Reduce default gripper-tool `max_step_m` from `0.04` to `0.02` (2 cm/step)
+  to cut inertial slip during transport, raise `move` `max_steps` default/limit
+  to `30` / `60` accordingly (`evoab/tools/gripper/contracts.py`,
+  `evoab/tools/gripper/provider.py`), and add a dense-scene pre-narrowing note
+  accounting for finger blade thickness.
+
 - Unify all model-facing arm pose representations (`robot_state`, `state`, and
   `move` receipts) to fixed-axis XYZ Euler angles (`position_m` + `rpy_rad` /
   6D `[x, y, z, roll, pitch, yaw]` in radians) instead of `quaternion_wxyz`:

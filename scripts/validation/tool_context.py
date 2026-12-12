@@ -984,6 +984,24 @@ class ToolContextTests(unittest.TestCase):
                 "intent": "Descend to grasp height.",
             })
 
+    def test_default_motion_step_and_pre_narrow_note(self):
+        from evoab.tools.gripper.contracts import MotionParameters, MoveRequest
+        from evoab.tools.gripper.provider import GripperTools, tool_specs
+
+        self.assertEqual(MotionParameters().max_step_m, 0.02)
+        req = MoveRequest(targets=[{"arm": "left", "pose": [0.0, 0.0, 0.8, 0.0, 1.5, 0.0]}])
+        self.assertEqual(req.max_steps, 30)
+        req_long = MoveRequest(targets=[{"arm": "left", "pose": [0.0, 0.0, 0.8, 0.0, 1.5, 0.0]}], max_steps=60)
+        self.assertEqual(req_long.max_steps, 60)
+
+        specs = {spec.name: spec for spec in tool_specs(["left"])}
+        self.assertEqual(specs["move"].input_schema["properties"]["max_steps"]["maximum"], 60)
+        self.assertIn("0.02m", specs["move"].description)
+
+        notes = GripperTools.prompt_contributions.fget(None)[0].system
+        self.assertIn("pre-narrow `gripper_opening_m`", notes)
+        self.assertIn("finger blade thickness", notes)
+
 
 if __name__ == "__main__":
     unittest.main()
