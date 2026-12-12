@@ -1,0 +1,91 @@
+# Generated from evoab/embody/openarm/self_collision.py capsule geometry
+# (enactic/openarm_description @ e36b9fda795ecaad8c0ef8c71a34f2fd4dd9f532).
+# Override urdf_path here or via [planner.arms.<side>].urdf_path in hardware TOML.
+robot_cfg:
+  kinematics:
+    format_version: 2.0
+    urdf_path: openarm_v2.urdf
+    base_link: openarm_left_base_link
+    tool_frames: [openarm_left_ee_base_link]
+    collision_link_names: [openarm_left_base_link, openarm_left_link1, openarm_left_link2,
+      openarm_left_link3, openarm_left_link4, openarm_left_link5, openarm_left_link6,
+      openarm_left_ee_base_link]
+    collision_spheres:
+      openarm_left_base_link:
+      - center: [-6.1e-05, 0.03125, -0.020205]
+        radius: 0.058023
+      - center: [-6.1e-05, 0.03125, -4.2e-05]
+        radius: 0.058023
+      - center: [-6.1e-05, 0.03125, 0.02012]
+        radius: 0.058023
+      openarm_left_link1:
+      - center: [0.001162, 0.060877, -1.0e-05]
+        radius: 0.058659
+      - center: [0.001162, 0.03616, -1.0e-05]
+        radius: 0.058659
+      openarm_left_link2:
+      - center: [-0.0069, 4.0e-05, -0.029653]
+        radius: 0.055857
+      - center: [-0.0069, 4.0e-05, 0.000242]
+        radius: 0.055857
+      openarm_left_link3:
+      - center: [-0.003743, -1.6e-05, -0.152966]
+        radius: 0.044315
+      - center: [-0.003743, -1.6e-05, -0.127627]
+        radius: 0.044315
+      - center: [-0.003743, -1.6e-05, -0.102287]
+        radius: 0.044315
+      - center: [-0.003743, -1.6e-05, -0.076948]
+        radius: 0.044315
+      - center: [-0.003743, -1.6e-05, -0.051608]
+        radius: 0.044315
+      - center: [-0.003743, -1.6e-05, -0.026269]
+        radius: 0.044315
+      openarm_left_link4:
+      - center: [-0.005026, 3.1e-05, -0.066041]
+        radius: 0.051843
+      - center: [-0.005026, 3.1e-05, -0.033216]
+        radius: 0.051843
+      - center: [-0.005026, 3.1e-05, -0.000392]
+        radius: 0.051843
+      openarm_left_link5:
+      - center: [-9.9e-05, -1.2e-05, -0.102125]
+        radius: 0.04529
+      - center: [-9.9e-05, -1.2e-05, -0.078805]
+        radius: 0.04529
+      - center: [-9.9e-05, -1.2e-05, -0.055485]
+        radius: 0.04529
+      - center: [-9.9e-05, -1.2e-05, -0.032165]
+        radius: 0.04529
+      openarm_left_link6:
+      - center: [0.001196, 0.005217, 0.0005]
+        radius: 0.03933
+      - center: [0.001196, -0.005208, 0.0005]
+        radius: 0.03933
+      openarm_left_ee_base_link:
+      - center: [0.00661, 0.015693, -0.075082]
+        radius: 0.05228
+      - center: [0.00661, -0.016444, -0.075082]
+        radius: 0.05228
+    collision_sphere_buffer: 0.0
+    self_collision_buffer: {openarm_left_base_link: 0.0, openarm_left_link1: 0.0,
+      openarm_left_link2: 0.0, openarm_left_link3: 0.0, openarm_left_link4: 0.0, openarm_left_link5: 0.0,
+      openarm_left_link6: 0.0, openarm_left_ee_base_link: 0.0}
+    self_collision_ignore:
+      openarm_left_base_link: [openarm_left_link1, openarm_left_link2]
+      openarm_left_link1: [openarm_left_base_link, openarm_left_link2, openarm_left_link3]
+      openarm_left_link2: [openarm_left_base_link, openarm_left_link1, openarm_left_link3]
+      openarm_left_link3: [openarm_left_link1, openarm_left_link2, openarm_left_link4]
+      openarm_left_link4: [openarm_left_link3, openarm_left_link5]
+      openarm_left_link5: [openarm_left_ee_base_link, openarm_left_link4, openarm_left_link6]
+      openarm_left_link6: [openarm_left_ee_base_link, openarm_left_link5]
+      openarm_left_ee_base_link: [openarm_left_link5, openarm_left_link6]
+    cspace:
+      joint_names: [openarm_left_joint1, openarm_left_joint2, openarm_left_joint3,
+        openarm_left_joint4, openarm_left_joint5, openarm_left_joint6, openarm_left_joint7]
+      default_joint_position: [0.0, -0.2, 0.0, 0.5, 0.0, 0.0, 0.0]
+      cspace_distance_weight: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+      null_space_weight: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+      max_acceleration: 4.0
+      max_jerk: 40.0
+  load_dynamics: false
