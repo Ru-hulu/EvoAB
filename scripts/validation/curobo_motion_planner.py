@@ -408,9 +408,10 @@ pose = [0.0, 0.0, 0.3, 1.0, 0.0, 0.0, 0.0]
                     episode = Episode(client, connected, Path(tmp) / "run", artifacts=store)
                     tools = GripperTools(episode)
 
-                    # 1. Single-goal move over 0.20 m (requires multi-waypoint wholepath via cuRobo).
+                    # 1. Single-goal move over 0.20 m with max_steps=60 (verifies PathCommand max_segments=60).
                     move_out = tools.move(
                         targets=[{"arm": "left", "pose": [0.50, 0.20, 0.40, 0.0, 0.0, 0.0]}],
+                        max_steps=60,
                     )
                     self.assertTrue(move_out.success, move_out.to_dict())
                     move_fb = move_out.extra["feedback"]
