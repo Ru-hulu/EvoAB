@@ -5,7 +5,6 @@ recursive-include assets *.md *.png *.html *.pdf *.sh *.txt
 recursive-include scripts *.sh *.py *.json *.md *.txt *.toml *.ts
 recursive-exclude * __pycache__ *.py[cod]
 recursive-include examples *.sh *.py *.json *.toml *.md *.yaml *.yml
-prune archive
 prune tests
 
 

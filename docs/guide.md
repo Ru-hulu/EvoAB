@@ -149,10 +149,8 @@ evoab run --benchmark calvin --task open_drawer --recipe tools --model my-model 
 | `--benchmark`, `--recipe`, `--set` | The benchmark (`libero`, `libero_pro`, `calvin` or a custom one), the method (id, directory or file), recipe overrides |
 | `--task`, `--seed`, `--instruction` | The episode; task IDs are what `evoab benchmarks tasks` lists (LIBERO: `SUITE/TASK`) |
 | `--env-gpu` | Which GPU the environment's container uses |
-| `--sam3-url`, `--action-model-url`, `--action-model-checkpoint-sha256` | Where perception and policy services run, and which checkpoint |
-| `--model`, `--reasoning-effort` | Which model preset, and its effort |
-| `--verifier-model`, `--verifier-url` | Run post-episode VLM visual verification in-process with a model preset (`none` disables automatic verification), or submit to a shared verifier service |
-| `--episode-timeout-s`, `--output-dir`, `--experience-dir`, `--monitor` | Wall-clock budget, outputs, live console |
+| `--model`, `--base-url`, `--reasoning-effort` | Which OpenAI-compatible model, endpoint and effort |
+| `--episode-timeout-s`, `--output-dir`, `--max-turns` | Wall-clock budget, outputs and turn limit |
 | `--debug` | Verbose logs and raw model requests in the run record; never changes what the agent sees or does |
 | `--validate-config`, `--print-config` | Check or print the resolved configuration offline |
 
@@ -551,8 +549,7 @@ robot.locate(method="pixels", snapshot_id=snapshot_id, camera="head",
              target="middle block", points=[{"x_px": 275, "y_px": 230}])
 ```
 
-`pixels` accepts 1–4 surface samples per target. Segment `point` and each
-triangulation `observations[].pixel` use the same named format. Returned
+`pixels` accepts 1–4 surface samples per target (or a batch of 1–12 `{target, points}` entries via `targets`). Returned
 `input_pixels` includes every sample; `geometry.valid` indicates which had valid
 depth, and `geometry.pixels` pairs with `geometry.points_xyz` for valid samples
 only. Overlay captions identify the target, camera and snapshot. Inspect the
@@ -629,113 +626,13 @@ migrate gripper arguments out of `move` into `set_gripper`.
 
 ## Results
 
-Runs default to `$EVOAB_RUNS_ROOT` or `~/evoab-runs`. Studio, the CLI and
-the verifier use this root. If you choose another root with `--output-dir`,
-start the verifier with the same `--runs-root` or set `EVOAB_RUNS_ROOT` for
-both processes. Episodes that carry experience reserve their experience
-directory until they finish. Choose separate `--experience-dir` paths when
-running them in parallel.
+Runs default to `$EVOAB_RUNS_ROOT` or `~/evoab-runs`.
 
-The append-only
-`trajectory.jsonl` holds run events, the native outcome, execution timing, and the verification verdict.
-Read token counts from the run's `llm_calls.jsonl`. Each provider attempt
-writes one row, including retries, compaction, Direct action inference,
-delegated roles, chunk review, observation prompts and later verifier calls.
-If an OpenAI-compatible endpoint rejects Responses and the client falls back to
-Chat Completions, the rejected request and successful request each have their own timing.
-The global nanobot usage store continues to record the final result of the negotiated call.
-`RunResult.usage`, the CLI and Studio derive current totals from these rows.
-OpenAI-compatible Chat Completions and Responses retain explicitly reported reasoning tokens,
-including streamed responses. Other transports use the breakdown exposed by their adapter. An unexplained difference
-between the total and the reported parts remains unclassified. Studio groups
-usage by the model that handled each attempt, including delegated work.
-The ledger's `preset` and the SDK's `usage_by_role_preset` identify the preset
-selected for the role. When a fallback serves a request, its tokens stay in
-that entry-preset group. The ledger's `provider` and `model`, and Studio's
-per-model breakdown, identify the provider and model that actually served it.
-Model timings sum physical attempt durations for each model, role, or phase.
-Across overlapping calls, the overall `llm_s` counts wall time once. The
-`other_s` field is active episode time outside measured model, tool and
-available telemetry intervals.
-Group by `role` or `phase` to separate execution costs from verification.
-Accounting assumes a trusted run directory. Processes with write access can change these files.
-New call ledgers are owner-writable. Run the verifier as the episode's service account
-or grant it read and write access to both the ledger and trajectory. If the ledger
-does not exist yet, the verifier also needs permission to create it in the run
-directory, or the episode owner can create it first and grant that access.
-A verifier whose ledger write fails attempts to record a receipt ID in the sealed trajectory.
-Its verdict also identifies writes still pending at completion.
-The totals stay marked incomplete until the corresponding calls become readable.
-If neither file can accept a write and the verifier process exits, the archive cannot
-report that lost attempt. An ordinary model call still pending in memory when
-the runner exits can also be absent without a receipt. Finish pending verifications before rolling back to a
-version that does not recognize post-seal accounting receipts.
-Each `agent/rounds.jsonl` entry records iteration, model, tool and queue
-timings. If a scheduler event is missing, the corresponding per-tool duration
-is unknown (`null`). Overall tool and queue totals cover the measured intervals.
-`tool_timing_complete` reports whether both were available for every recorded tool.
-Repeated recipes write a sequence summary of the outcomes, usage
-and timing observed at completion. Each sequence keeps its own copy under
-`.sequences/` in the runs directory. The root-level `sequence_summary.json`
-contains the most recently completed sequence.
-Each new record begins with a readable
-English `label`, such as `Tool · move · Receipt` or `Verification Result`.
-The `type` field identifies the event schema. For `AgentActivity`, the original
-activity title is stored as `activity_label` in new records. Older runs may
-store it in `label`. The directory also contains `recipe.json`,
-`effective_prompt.md` and `tools.json` (the agent's prompt and tools), content-addressed `images/` and
-`artifacts/` when the harness persists artifacts (managed simulation camera samples live under
-`environment/images/` and `environment/artifacts/`), `roles/NNN_<role>/` for delegations and `direct/` for action-chunk
-requests. `evoab replay "${EVOAB_RUNS_ROOT:-$HOME/evoab-runs}"` replays saved runs in the browser without a model.
-
-To exercise the verifier transport, start the stub in a separate terminal with
-a shared directory containing the session files and environment image archive.
-
-```bash
-python -m evoab.servers.verifier.server --port 18780
-```
-
-Add `--verifier-url http://127.0.0.1:18780` to `evoab run`, or set
-`SessionConfig.verifier_url` in the Python SDK. This option uses the EvoAB
-Session lifecycle. Use the same absolute filesystem paths on the service hosts.
-Restart the benchmark container after updating the mounted EvoAB checkout so
-its environment service publishes recorded image paths. For a wheel-based
-runtime, rebuild with the updated wheel. Each `observation_sampled` row in `trajectory.jsonl` identifies its
-native step, capture time, snapshot manifest and per-camera PNG paths.
-
-The stub exercises queueing, file access, durable append and completion
-acknowledgement. Its `verification.backend` is `stub` and its placeholder
-verdict is `insufficient_evidence`. The native evaluator supplies the task
-score. `--verifier-timeout-s` defaults to 30 seconds. When completion cannot
-be confirmed, the run reports a nonzero exit code. Inspect `trajectory.jsonl` for
-the latest persisted verification status. A queued job can finish after the
-request times out.
-
-For visual verification, configure a preset for a hosted model API that accepts
-text and image inputs. The worker uses the provider URL, model ID and credentials
-from EvoAB's model configuration. Install the agent extra in the worker's
-environment. For a preset named `verifier-api`, start the worker as follows.
-See [Models](#models) for provider and preset setup.
-
-```bash
-python -m evoab.servers.verifier.server --model-preset verifier-api
-```
-
-The worker sends the API the task, native outcome summary, up to 32 execution
-events, and every PNG from every recorded camera group in native-step order.
-The approximately 400 ms cadence comes from the simulation environment. For
-long episodes the worker carries cited observations from one request into the
-next. The final request produces the verdict. By default each request carries
-up to four groups and twelve images. Adjust the per-request limits with
-`--max-camera-groups` and `--images-per-request`. The worker splits large
-groups across requests so every view is included.
-It appends the verdict and cited event references to `trajectory.jsonl`.
-The model can return an empty list of event citations. The worker still records
-the diagnosis with a reference to the native verdict and acknowledges completion.
-A boolean native verdict determines the score. When `task_success` is null or
-absent, the worker skips model analysis and records `backend: skipped` and
-`result: insufficient_evidence` in the completed verification.
-Set the Session's `--verifier-timeout-s` to cover queueing and the API response time.
+The append-only `trajectory.jsonl` holds run events, the native outcome, and
+execution summary. `agent/rounds.jsonl` records per-iteration context metadata,
+assistant text, tool calls, timing, and token usage. The run directory also
+contains `effective_prompt.md`, `tools.json`, and content-addressed `images/`
+and `artifacts/`.
 
 ## Python SDK
 
@@ -744,8 +641,7 @@ from evoab import AgentConfig, SessionConfig, run
 
 result = run(SessionConfig(
     benchmark="calvin", env_url="http://127.0.0.1:18760",
-    recipe="code", recipe_overrides={"roles.main.act": ["tools", "code"]},
-    agent=AgentConfig(model="my-model"),
+    agent=AgentConfig(model="my-model", base_url="https://api.example.com/v1"),
 ))
 print(result.task_success, result.usage, result.timing)
 ```

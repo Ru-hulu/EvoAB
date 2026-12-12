@@ -187,8 +187,7 @@ class Toolkit:
         result_dict = result.to_dict()
         if self._event_bus:
             from evoab.records.events import ToolResult as ToolResultEvent
-            from evoab.runtime import current_execution_id
-            from evoab.runtime.correlation import current_call
+            from evoab.runtime import current_call, current_execution_id
 
             self._event_bus.emit(
                 ToolResultEvent(

@@ -25,19 +25,15 @@ families are examples of this architecture, not a closed list of allowed tools.
 |---|---|
 | `cli.py`, `config.py`, `session.py` | Resolve configuration and assemble/own the single-agent run lifecycle |
 | `agent/` | The built-in tool-calling agent: `loop.py` runs the native OpenAI-compatible loop over robot tools; `client.py` wraps `openai.AsyncOpenAI`; `context/` prompt and per-turn state/observation assembly |
-| `tools/` | Define model-visible tool schemas, handlers, orchestration, feedback and resource requirements (`gripper`, `scene`, `episode`) |
-| `runtime/` | Schedule tool work, enforce resource exclusion and manage episode stop control |
+| `tools/` | Define model-visible tool schemas, handlers, orchestration and feedback (`gripper`, `scene`, `episode`) |
+| `runtime/` | Synchronous tool executor (`ToolExecutor`) and episode stop control (`EpisodeControl`) |
 | `envs/` | Adapt native simulation benchmarks (`libero`, `libero_pro`, `calvin`, `custom`) and compose shared tool modules; `protocol/` the environment HTTP v4 contract and client, `docker/` container setup and start |
 | `embody/` | Robot targets, uniform System 0 runtime (`runtime/`), sim/hardware drivers and kinematics |
-| `servers/` | Optional user-run perception (SAM3) and session verification services |
+| `servers/` | Shared HTTP service hosting helpers (`hosting.py`, `http.py`, `errors.py`) |
 | `records/` | Run artifacts, logging and direct JSONL trajectory events (`trajectory.jsonl`) |
 | `apps/workbench/` | CLI utilities for `images`, `benchmarks`, and `robots` |
 | `resources/` | Package robot-facing runtime prompts |
 
-- To add or reproduce a method, write a recipe over the three ways of acting with
-  the connected episode's tools; follow [the add-method skill](docs/agent_skills/add-evoab-method/SKILL.md).
-  `evoab/methods/` holds only `tools`, `code` and `action`. Never branch on a
-  method id in code; extend recipe contracts instead.
 - To change robot behavior, modify or add tools in an existing tool set, or
   create `tools/<family>/` for a new tool set. Keep reusable behavior there even
   when the first user is one environment. Avoid concrete integration imports;
@@ -50,7 +46,7 @@ families are examples of this architecture, not a closed list of allowed tools.
   a tool family for a different agent capability; native sensor setup belongs
   in the adapter. Expose only capabilities the selected environment supports.
 - Keep the agent loop in `agent/loop.py`, OpenAI-compatible model connections in `agent/client.py`,
-  and scheduling in `runtime/`. Rendering and logging consume
+  and tool dispatch/stop control in `runtime/`. Rendering and logging consume
   shared state/events; they do not implement robot control.
 - Keep native dependencies at service/startup boundaries so CLI help and offline
   configuration validation do not require robot or model runtimes.

@@ -64,11 +64,7 @@ class LaunchPlan:
 
 
 def adapter_for(args):
-    """Resolve the environment's deployment module without importing simulator runtimes.
-
-    Only environments are deployed. Policy (actor) and SAM3 services are run by
-    users and reached by URL (``--action-model-url``, ``--sam3-url``).
-    """
+    """Resolve the environment's deployment module without importing simulator runtimes."""
     from evoab.envs import load_integration
     if not args.integration:
         raise ValueError('Environment deployment requires --benchmark')

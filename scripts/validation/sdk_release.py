@@ -70,18 +70,18 @@ session = Session(SessionConfig(benchmark='libero_pro',
 session.close()  # Validate configuration only; do not connect or finalize an episode.
 ImageConfig(benchmark="calvin").resolve()
 DeploymentConfig(benchmark="libero", task="libero_spatial/0", depth=False).resolve()
-try:
-    ImageConfig(service="sam3")
-except ValueError:
-    pass  # SAM3 services are run by users and reached by URL
-else:
-    raise AssertionError('A model-service setup was accepted')
 assert not any(name in sys.modules for name in ("mujoco", "jax", "torch", "scipy"))
 resolved = SessionConfig(benchmark='libero_pro', env_url='http://127.0.0.1:18760', max_turns=25).resolve()
 assert resolved.max_turns == 25
 for removed in ('evoab.recipe', 'evoab.methods', 'evoab.agent.act', 'evoab.agent.team',
                 'evoab.agent.memory', 'evoab.agent.models', 'evoab.servers.mcp', 'evoab.servers.actor',
+                'evoab.servers.verifier', 'evoab.servers.perception', 'evoab.servers.batching',
+                'evoab.runtime.scheduler', 'evoab.runtime.parallel', 'evoab.runtime.replanning',
+                'evoab.runtime.serial', 'evoab.runtime.correlation',
                 'evoab.tools.hybrid', 'evoab.tools.observation', 'evoab.tools.user', 'evoab.tools.clean',
+                'evoab.tools.results', 'evoab.tools.scene.triangulation',
+                'evoab.records.artifacts.discovery', 'evoab.envs.libero_pro.demo_assets',
+                'evoab.envs.libero.relative_action', 'evoab.envs.calvin.relative_action',
                 'evoab.apps.studio', 'evoab.apps.web', 'evoab.envs.observation',
                 'evoab.records.telemetry', 'evoab.runtime.views',
                 'evoab.apps.workbench.trace', 'evoab.apps.workbench.service'):

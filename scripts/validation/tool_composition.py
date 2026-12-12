@@ -88,10 +88,8 @@ def assembled(configuration, directory, *, command="run", calibrated=True,
                                   return_value=environment))
         stack.enter_context(patch("evoab.tools.gripper.provider.GripperTools.move",
                                   return_value=ToolOutput(extra={"held": True})))
-        perception = stack.enter_context(patch("evoab.servers.perception.client.PerceptionClient"))
         try:
             assembly = assemble_session(args)
-            assert perception.call_count == int(bool(args.sam3_url and cameras))
             yield assembly, environment
         finally:
             if assembly is not None:
@@ -137,10 +135,6 @@ class CompositionChecks(unittest.TestCase):
                 self.assertEqual(surface(assembly), base | extra)
                 recorded = json.loads((self.directory / "tools.json").read_text())
                 self.assertEqual(recorded, assembly.executor.get_tool_schemas())
-        with assembled(config(sam3_url="http://perception.invalid"), self.directory,
-                       calibrated=False) as (assembly, _):
-            locate = next(spec for spec in assembly.executor.get_tool_schemas() if spec["name"] == "locate")
-            self.assertEqual(locate["input_schema"]["properties"]["method"]["enum"], ["segment"])
         with assembled(cfg, self.directory, cameras=False, capabilities=("live_robot_state",)) as (assembly, _):
             self.assertEqual(surface(assembly), {"move", "set_gripper", "view_env_state", "get_robot_status", "finish"})
 
@@ -155,8 +149,8 @@ class CompositionChecks(unittest.TestCase):
                     "--task", "validation-task", "--env-url", "http://fixture.invalid",
                     "--max-turns", "7", "--no-depth"]
             args = resolve_settings(parser.parse_args(argv), spec, agent_enabled=True)
-            self.assertEqual((args.model, args.base_url, args.tool_return_mode, args.max_turns, args.depth),
-                             ("fixture", "https://api.example.invalid/v1", "immediate", 7, False))
+            self.assertEqual((args.model, args.base_url, args.max_turns, args.depth),
+                             ("fixture", "https://api.example.invalid/v1", 7, False))
         self.assertFalse({"isaacsim", "mujoco", "torch"} & set(sys.modules))
 
     def test_read_only_episode_omits_motion_and_its_prompt(self):

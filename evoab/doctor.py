@@ -14,8 +14,6 @@ import importlib.metadata
 import json
 import os
 import platform
-import shutil
-import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -106,13 +104,8 @@ def _distribution_version(name: str) -> str:
     return importlib.metadata.version(name)
 
 
-def _which(name: str) -> str | None:
-    return shutil.which(name)
-
-
 def _access(path: Path, mode: int) -> bool:
     return os.access(path, mode)
-
 
 
 def _package_version() -> str:
@@ -123,25 +116,6 @@ def _package_version() -> str:
 
 def _python_version_info() -> Any:
     return sys.version_info
-
-
-def _binary_version(path: str) -> tuple[str | None, str | None]:
-    """Return (first output line, None) or (None, error description)."""
-    try:
-        completed = subprocess.run(
-            [path, "--version"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError) as error:
-        return None, f"{type(error).__name__}: {error}"
-    lines = (completed.stdout or completed.stderr or "").strip().splitlines()
-    first = lines[0].strip() if lines else ""
-    if completed.returncode != 0:
-        return None, f"exit status {completed.returncode}"
-    return first, None
 
 
 def check_python_version() -> Check:

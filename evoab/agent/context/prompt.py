@@ -126,8 +126,6 @@ class PromptContext:
     session_dir: Path | None = None
     # The first user message already carries a calibrated RGB observation.
     initial_observation: bool = False
-    tool_return_mode: str = "immediate"
-    resource_scheduling: str = "per-resource"
     tool_names: tuple[str, ...] = ()
     tool_prompt_resources: tuple[str, ...] = ()
 
@@ -151,10 +149,6 @@ def assemble_prompt(
 ) -> Prompt:
     """Append concise runtime guidance, then persist the complete agent input."""
     prompts = get_prompts_dir()
-    if context.tool_return_mode not in {"immediate", "background"}:
-        raise ValueError(f"Invalid tool return mode: {context.tool_return_mode}")
-    if context.resource_scheduling not in {"per-resource", "global-serial"}:
-        raise ValueError(f"Invalid resource scheduling: {context.resource_scheduling}")
     prompt = _append_resource(base, prompts / "runtime" / "common.md")
     for name in context.tool_prompt_resources:
         prompt = _append_resource(prompt, prompts / "runtime" / name)

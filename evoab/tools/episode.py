@@ -1,15 +1,8 @@
 """Submit a completion claim through the shared episode lifecycle."""
-from evoab.runtime.scheduler import ToolExecutionPolicy
 from evoab.envs.protocol.contracts import RequestRejected
 from evoab.tools.toolkit import ToolOutput, ToolProvider, ToolSpec, bind_tools, schema
 
 NAMES = ("finish",)
-
-
-def tool_policies():
-    # finish stays allowed while a failed action awaits a replan, so the model can still report.
-    return {"finish": ToolExecutionPolicy(resource_key="episode", concurrency="exclusive", mutates_world=True,
-                                          ends_episode=True)}
 
 
 # Each status the completion tool can report, with the reason the episode records for it.

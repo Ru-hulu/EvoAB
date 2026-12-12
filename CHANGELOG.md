@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- Streamline the core runtime, perception, and packaging surface around the
+  single-agent multi-embodiment / multi-simulator loop:
+  - Removed the multi-scheduler execution layer (`evoab/runtime/{scheduler,parallel,replanning,serial,correlation}.py`),
+    `ToolExecutionPolicy`, `ToolJob`, `--resource-scheduling`, and `--execution-mode`.
+    `evoab/runtime/__init__.py` now provides a minimal synchronous `ToolExecutor`
+    and context tracking alongside `EpisodeControl`.
+  - Removed the post-seal VLM verifier server/client (`evoab/servers/verifier/`),
+    `--verifier-url`, `--verifier-model`, `--verifier-timeout-s`, and
+    `verification_completed` trajectory hooks.
+  - Removed the SAM3 segmentation service/client (`evoab/servers/perception/`,
+    `evoab/servers/batching.py`, `--sam3-url`, `scripts/deploy/services/perception/`),
+    multi-view triangulation (`evoab/tools/scene/triangulation.py`), and mask/plane
+    helpers (`project_mask`, `mask_geometry_quality`, `fit_plane`). `locate` now
+    exposes calibrated single- and batch-target `method="pixels"` depth back-projection.
+  - Removed legacy `archive/`, obsolete `docs/agent_skills/add-evoab-method/`,
+    LIBERO-PRO demo preview downloader (`evoab/envs/libero_pro/demo_assets.py`,
+    `evoab/envs/libero_pro/previews/`, `evoab benchmarks previews`), and unused
+    helpers (`evoab/records/artifacts/discovery.py`, `evoab/tools/results.py`,
+    `evoab/envs/{libero,calvin}/relative_action.py`, dead helpers in `evoab/doctor.py`).
+  - Trimmed the RL environment-setting example JSON under
+    `docs/agent_skills/environment-setting-code/assets/` to a concise schema sample.
+
 - Raise `PathCommand.max_segments` upper bound from `40` to `60`
   (`evoab/envs/protocol/contracts.py`) so `wholepath` environments accept
   `move(..., max_steps=60)` without protocol validation errors.

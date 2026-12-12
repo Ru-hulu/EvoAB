@@ -23,7 +23,7 @@ from evoab.envs.base import (
 from evoab.records.artifacts.records import RunResult
 from evoab.records.artifacts.run import build_run_result, normalize_run_result
 from evoab.records.artifacts.store import ArtifactStore
-from evoab.records.artifacts.trajectory import TRAJECTORY, compact_summary, read_run_records, write_start_failure
+from evoab.records.artifacts.trajectory import TRAJECTORY, compact_summary, write_start_failure
 from evoab.records.events import (
     AgentRunFinished,
     ErrorEvent,
@@ -34,7 +34,7 @@ from evoab.records.events import (
     SessionOpened,
 )
 from evoab.records.logging import get_logger
-from evoab.runtime import ToolExecutor, connect_execution_events, create_executor
+from evoab.runtime import ToolExecutor
 from evoab.runtime.episode import EpisodeControl
 from evoab.tools.client import ToolClient
 from evoab.tools.toolkit import Toolkit
@@ -154,20 +154,13 @@ def assemble_session(args, *, control: EpisodeControl | None = None) -> SessionA
         args.tool_modules = tuple(bound.module.name for bound in assembly.bindings)
 
         tools = assembly.tools
-        policies = assembly.policies
         tool_names = frozenset(tool.name for tool in tools)
         prompt_tool_names = tuple(sorted(tool_names))
 
         toolkit = Toolkit(stop_condition=lambda: control.stopped)
         # Preserve tool order so provider composition does not change model-visible schema order.
         toolkit.register_tools(sorted(tools, key=lambda tool: tool.name))
-        listeners = tuple(listener for provider in assembly.providers for listener in getattr(provider, "listeners", ()))
-        execution_mode = getattr(args, "execution_mode", None) or integration_spec.execution_mode
-        executor = create_executor(
-            execution_mode, toolkit, policies, listeners=listeners,
-            tool_return_mode=args.tool_return_mode,
-            resource_scheduling=args.resource_scheduling,
-        )
+        executor = ToolExecutor(toolkit)
         schemas = executor.get_tool_schemas()
         (session_dir / "tools.json").write_text(
             json.dumps(schemas, indent=2, allow_nan=False) + "\n"
@@ -184,8 +177,6 @@ def assemble_session(args, *, control: EpisodeControl | None = None) -> SessionA
             episode=session.episode,
             session_dir=session_dir,
             initial_observation=args.initial_observation,
-            tool_return_mode=args.tool_return_mode,
-            resource_scheduling=args.resource_scheduling,
             tool_names=prompt_tool_names,
             tool_prompt_resources=tuple(path for bound in assembly.bindings for path in bound.module.runtime_prompts),
         )
@@ -288,8 +279,8 @@ logger = get_logger("session")
 class Session:
     """Synchronous ownership of one episode, its tools, optional agent and records.
 
-    Use one calling thread per Session. Background tool jobs share its executor;
-    cancel() may be called by another thread to request agent cancellation.
+    Use one calling thread per Session. cancel() may be called by another thread
+    to request agent cancellation.
     """
 
     def __init__(self, config: SessionConfig):
@@ -355,7 +346,6 @@ class Session:
             assembly = self._assembly
             self.events.open(assembly.session_dir, artifacts=assembly.artifacts)
             assembly.toolkit.set_event_bus(self.events)
-            connect_execution_events(assembly.executor, self.events)
             self._tools = ToolClient(assembly.executor, self._require_active)
             if args.instruction is None:
                 args.instruction = assembly.integration_session.episode.instruction
@@ -444,21 +434,13 @@ class Session:
             close_resource(self.events)
             return None
         assembly = self._assembly
-        pending_job = None
         try:
-            self.result, pending_job = _finalize_run(
+            self.result = _finalize_run(
                 assembly, self.events, self._args, self._agent_result, error, self._started,
             )
         finally:
             for resource in (self._agent, assembly.integration_session):
                 close_resource(resource)
-        if pending_job is not None and self.result is not None:
-            self.result = _run_post_seal_verification(
-                self.result,
-                pending_job,
-                self._args,
-                on_update=lambda updated: setattr(self, "result", updated),
-            )
         return self.result
 
     def close(self) -> None:
@@ -483,9 +465,8 @@ def run(args) -> None:
     """CLI adapter retaining process deadlines and exit status outside the Python API."""
     if deadline := runtime_env("EPISODE_DEADLINE"):
         args._episode_deadline = float(deadline)
-    logger.info("Starting: integration=%s, agent=%s, return=%s, scheduling=%s, execution=%s",
-                args.integration, args.agent_backend, args.tool_return_mode, args.resource_scheduling,
-                getattr(args, "execution_mode", None) or "integration default")
+    logger.info("Starting: integration=%s, agent=%s",
+                args.integration, args.agent_backend)
     logger.info("Limits: max_turns=%s, timeout=%s, reasoning_effort=%s",
                 args.max_turns, args.episode_timeout_s or "none", args.reasoning_effort)
     session = Session._from_resolved(args)
@@ -522,8 +503,8 @@ def _finalize_run(
     result,
     error_msg,
     started,
-) -> tuple[RunResult, Any]:
-    """Drain physical work, seal the episode, then publish its result."""
+) -> RunResult:
+    """Close executor, seal the episode, then publish its result."""
     lifecycle_outcome: EpisodeOutcome | None = (
         EpisodeOutcome(
             success=None,
@@ -594,29 +575,6 @@ def _finalize_run(
         storage_errors=storage_errors,
         artifact_storage=artifact_storage,
     )
-    verifier_url = getattr(args, "verifier_url", None)
-    verifier_model = getattr(args, "verifier_model", None)
-    verify_requested = bool(verifier_url or verifier_model)
-    job = None
-    if verify_requested:
-        from evoab.servers.verifier.contracts import VerificationJob
-        candidate = VerificationJob.for_session(assembly.session_dir, uuid4())
-        errors = record.get("storage_errors", {})
-        unavailable = []
-        episode = assembly.integration_session.episode
-        if getattr(episode, "outcome", None) is None or "native_outcome" in errors:
-            unavailable.append("native_outcome")
-        if events.trajectory_failed or "sample_index" in errors or not candidate.trajectory_path.is_file():
-            unavailable.append(TRAJECTORY)
-        if unavailable:
-            record["verification"] = {"status": "incomplete", "missing_inputs": unavailable,
-                                      "error": "Execution evidence could not be finalized"}
-        else:
-            job = candidate
-            pending = {"request_id": str(job.request_id), "status": "pending"}
-            if verifier_model:
-                pending["model"] = verifier_model
-            record["verification"] = pending
     record = normalize_run_result(assembly.session_dir, record)
     try:
         events.emit(RunSummary(summary=compact_summary(record)))
@@ -642,86 +600,9 @@ def _finalize_run(
         agent_result=result,
         error_msg=error_msg,
     )
-    pending_job = job if (job is not None and not finally_error) else None
-    if (finally_error or (verify_requested and job is None)) and not exit_code:
+    if finally_error and not exit_code:
         exit_code = 1
-    return RunResult(assembly.session_dir, record, exit_code), pending_job
-
-
-def _run_post_seal_verification(
-    run_result: RunResult,
-    job,
-    args,
-    *,
-    on_update: Callable[[RunResult], None] | None = None,
-) -> RunResult:
-    """Run external or in-process verification after episode/container resources are released."""
-    session_dir = run_result.session_dir
-    record = run_result.record
-    exit_code = run_result.exit_code
-    verifier_url = getattr(args, "verifier_url", None)
-    verifier_model = getattr(args, "verifier_model", None)
-    if verifier_url:
-        from evoab.servers.verifier.client import submit_verification
-        try:
-            submit_verification(verifier_url, job, args.verifier_timeout_s)
-        except Exception as error:
-            # A lost ACK leaves the worker free to finish its append.
-            logger.error("Verification completion unconfirmed for %s: %s", job.request_id, error)
-            exit_code = exit_code or 1
-    elif verifier_model:
-        from evoab.servers.verifier.server import process_job
-        try:
-            process_job(job, session_dir.parent.resolve(), model=verifier_model)
-        except BaseException as error:  # noqa: BLE001 - persist failed status even on interrupt so runs never stick pending.
-            is_interrupt = not isinstance(error, Exception)
-            reason = "Verification interrupted before completion" if is_interrupt else f"Verification failed: {error}"
-            logger.error("In-process verification failed for %s: %s", job.request_id, error)
-            failed_payload = {
-                "request_id": str(job.request_id),
-                "status": "failed",
-                "backend": "vlm",
-                "preset": verifier_model,
-                "result": "insufficient_evidence",
-                "evidence": [],
-                "failure_reason": reason,
-                "lesson": "",
-            }
-            try:
-                from evoab.records.artifacts.trajectory import append_verification
-                append_verification(job.trajectory_path, failed_payload)
-            except (OSError, ValueError) as persist_error:
-                logger.error("Could not persist failed verification status for %s: %s", job.request_id, persist_error)
-            exit_code = exit_code or 1
-            try:
-                persisted = read_run_records(session_dir).result
-            except (OSError, ValueError):
-                persisted = None
-            if isinstance(persisted, dict) and (persisted.get("verification") or {}).get("status") == "failed":
-                record = persisted
-            else:
-                record = {**record, "verification": failed_payload}
-            updated = RunResult(session_dir, record, exit_code)
-            if on_update is not None:
-                on_update(updated)
-            if is_interrupt:
-                raise
-            return updated
-    try:
-        persisted = read_run_records(session_dir).result or {}
-        saved = persisted.get("verification")
-        if not isinstance(saved, dict) or saved.get("request_id") != str(job.request_id):
-            raise ValueError("No matching verification request in the trajectory")
-        record = persisted
-        if saved.get("status") != "completed":
-            raise ValueError("No matching completed verification in the trajectory")
-    except (OSError, ValueError) as error:
-        logger.error("Incomplete persisted verification: %s", error)
-        exit_code = exit_code or 1
-    updated = RunResult(session_dir, record, exit_code)
-    if on_update is not None:
-        on_update(updated)
-    return updated
+    return RunResult(assembly.session_dir, record, exit_code)
 
 
 def _result_exit_code(*, outcome, task_success, agent_result, error_msg) -> int:

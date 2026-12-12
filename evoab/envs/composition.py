@@ -1,21 +1,19 @@
 """Bind an integration's tool providers to the connected episode."""
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
-from evoab.runtime.scheduler import ToolExecutionPolicy
 from evoab.tools.toolkit import ToolDef, ToolProvider
 
 
 @dataclass(frozen=True)
 class ToolModule:
-    """A provider factory and the policies for its possible operations."""
+    """A provider factory for a composable tool family."""
 
     name: str
     create: Callable[[Any], ToolProvider | None]
-    policies: Mapping[str, ToolExecutionPolicy] = field(default_factory=dict)
     label: str = ""
     description: str = ""
     runtime_prompts: tuple[str, ...] = ()
@@ -42,11 +40,6 @@ class ToolAssembly:
     def tools(self) -> list[ToolDef]:
         return [tool for bound in self.bindings for tool in bound.tools]
 
-    @property
-    def policies(self) -> dict[str, ToolExecutionPolicy]:
-        return {tool.name: bound.module.policies[tool.name] for bound in self.bindings
-                for tool in bound.tools if tool.name in bound.module.policies}
-
     def contributions_for(self, tool_names):
         result = []
         for bound in self.bindings:
@@ -57,14 +50,11 @@ class ToolAssembly:
 
 
 def validate_modules(modules) -> None:
-    names, policies = set(), set()
+    names = set()
     for module in modules:
         if module.name in names:
             raise ValueError(f"Duplicate tool module: {module.name}")
         names.add(module.name)
-        if overlap := policies.intersection(module.policies):
-            raise ValueError(f"Duplicate tool policies: {sorted(overlap)}")
-        policies.update(module.policies)
 
 
 def assemble_tools(session: Any, modules: tuple[ToolModule, ...]) -> ToolAssembly:

@@ -38,8 +38,6 @@ def build_run_result(
         "model": args.model,
         "task": getattr(args, "task", None) or env_meta.get("task_id"),
         "instruction": args.instruction,
-        "tool_return_mode": getattr(args, "tool_return_mode", "immediate"),
-        "resource_scheduling": getattr(args, "resource_scheduling", "per-resource"),
         "tool_modules": list(getattr(args, "tool_modules", ())),
         "suite": env_meta.get("suite"),
         "task_id": env_meta.get("task_id", env_meta.get("task")),

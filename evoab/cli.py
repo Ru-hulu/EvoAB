@@ -116,15 +116,9 @@ def build_parser(integration_spec=None) -> argparse.ArgumentParser:
                        help="Extra instructions appended to the system prompt")
     agent.add_argument("--initial-observation", action="store_true",
                        help="Attach a calibrated initial RGB observation in the first user message")
-    agent.add_argument("--resource-scheduling", choices=("per-resource", "global-serial"),
-                       default="per-resource", help="Tool scheduling policy (default: per-resource)")
-    agent.add_argument("--execution-mode", choices=("parallel", "replanning"), default=None,
-                       help="Override integration execution mode")
     services = common.add_argument_group("Services")
     services.add_argument("--env-url", dest="env_url",
                           help="HTTP(S) address of an already prepared episode service")
-    services.add_argument("--sam3-url", dest="sam3_url",
-                          help="Address of a running SAM3 service for object segmentation with locate")
     output = common.add_argument_group("Output and diagnostics")
     output.add_argument("--output-dir", help="Where the run directory is created (default: $EVOAB_RUNS_ROOT or ~/evoab-runs)")
     output.add_argument(
@@ -146,9 +140,6 @@ def build_parser(integration_spec=None) -> argparse.ArgumentParser:
     run = subparsers.add_parser(
         "run", parents=[common], allow_abbrev=False, help="Run an agent on one robot task"
     )
-    run.add_argument("--verifier-url", help="Submit the completed run to this verification service")
-    run.add_argument("--verifier-model", help="Verify the completed run in-process with this OpenAI-compatible model ID")
-    run.add_argument("--verifier-timeout-s", type=float, default=30, help="Verification acknowledgement timeout")
     run.add_argument("--instruction", help="Override the environment's task instruction")
     run.add_argument("--episode-timeout-s", type=_nonnegative, default=10800,
                      help="Episode wall-clock budget; excludes environment startup; 0 disables")
@@ -168,7 +159,6 @@ def build_parser(integration_spec=None) -> argparse.ArgumentParser:
     deploy = subparsers.add_parser("deploy", help="Run a prepared environment container in the foreground",
                                    allow_abbrev=False)
     kinds = deploy.add_subparsers(dest="service", required=True)
-    # Only environments are deployed; SAM3 services are reached by URL.
     service = kinds.add_parser("env", allow_abbrev=False)
     service.add_argument("--benchmark", required=True, metavar="NAME")
     service.add_argument("--task", help="Task ID as evoab benchmarks tasks lists it, e.g. libero_spatial/pick_up_...")

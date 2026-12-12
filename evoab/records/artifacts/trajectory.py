@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 from dataclasses import dataclass
@@ -15,8 +14,7 @@ from .run import read_result_json
 TRAJECTORY = "trajectory.jsonl"
 OUTCOME_FIELDS = ("task_success", "accepted", "failure_category")
 CONFIG_FIELDS = (
-    "integration", "agent_backend", "model", "task", "instruction", "tool_return_mode",
-    "resource_scheduling", "tool_modules",
+    "integration", "agent_backend", "model", "task", "instruction", "tool_modules",
     "max_turns", "episode_timeout_s", "reasoning_effort",
 )
 EVENT_LABELS = {
@@ -27,12 +25,9 @@ EVENT_LABELS = {
     "observation_sampled": "Camera Observation",
     "native_outcome": "Environment Outcome",
     "run_summary": "Run Summary",
-    "verification_completed": "Verification Result",
-    "ToolQueueSnapshot": "Tool Queue Snapshot",
-    "AssistantText": "Assistant Message",
     "ErrorEvent": "Error",
 }
-TOOL_EVENT_DETAILS = {"ToolCall": "Call", "ToolResult": "Receipt", "ToolExecution": "Execution"}
+TOOL_EVENT_DETAILS = {"ToolCall": "Call", "ToolResult": "Receipt"}
 
 
 @dataclass(frozen=True)
@@ -54,10 +49,7 @@ def compact_summary(record: dict) -> dict:
 def _event_label(record: dict) -> str:
     kind = record.get("type", "Event")
     if kind in TOOL_EVENT_DETAILS:
-        detail = TOOL_EVENT_DETAILS[kind]
-        if kind == "ToolExecution" and (phase := record.get("phase")):
-            detail = phase.replace("_", " ").title()
-        return " · ".join(part for part in ("Tool", record.get("tool_name"), detail) if part)
+        return " · ".join(part for part in ("Tool", record.get("tool_name"), TOOL_EVENT_DETAILS[kind]) if part)
     return EVENT_LABELS.get(kind, kind)
 
 
@@ -106,12 +98,10 @@ def _latest_records(stream: BinaryIO) -> Iterator[dict]:
 
 
 def _project(events: Iterable[dict]) -> RunRecords:
-    summary = closed = native = verified = None
+    summary = closed = native = None
     for event in events:
         kind = event.get("type")
-        if kind == "verification_completed" and verified is None:
-            verified = event["verification"]
-        elif kind == "SessionClosed" and closed is None:
+        if kind == "SessionClosed" and closed is None:
             closed = event
         elif kind == "run_summary" and summary is None:
             summary = event["summary"]
@@ -126,8 +116,6 @@ def _project(events: Iterable[dict]) -> RunRecords:
         result.update(summary)
         result.update(task_success=closed.get("task_success"), accepted=closed["accepted"],
                       failure_category=closed.get("failure_category"))
-        if verified is not None:
-            result["verification"] = verified
     return RunRecords(result, native["outcome"] if native is not None else None,
                       native.get("event_seq") if native is not None else None,
                       closed.get("event_seq") if closed is not None else None)
@@ -168,29 +156,3 @@ def write_start_failure(directory: Path, record: dict) -> None:
                                    **{key: record[key] for key in OUTCOME_FIELDS}}))
         stream.flush()
         os.fsync(stream.fileno())
-
-
-def _append_verification_event(stream, event: dict) -> None:
-    """Append a sequenced event after the seal, discarding only a torn tail."""
-    last_seq = next(record["event_seq"] for record in _latest_records(stream) if type(record.get("event_seq")) is int)
-    end, _ = next(_reverse_lines(stream))
-    stream.seek(end)
-    stream.truncate()
-    stream.write(encode_event({**event, "event_seq": last_seq + 1, "timestamp": time()}).encode("utf-8"))
-    stream.flush()
-    os.fsync(stream.fileno())
-
-
-def append_verification(path: Path, verification: dict) -> None:
-    """Append once after the session seal, including when jobs race or retry."""
-    with path.open("r+b") as stream:
-        fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
-        records = _project(_latest_records(stream))
-        current = (records.result or {}).get("verification", {})
-        if current.get("request_id") != verification["request_id"] or records.sealed_event_seq is None:
-            raise ValueError("Verification request does not belong to this sealed run")
-        if current.get("status") == "completed":
-            return
-        if current.get("status") != "pending":
-            raise ValueError("Run is not awaiting verification")
-        _append_verification_event(stream, {"type": "verification_completed", "verification": verification})

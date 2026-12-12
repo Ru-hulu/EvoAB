@@ -114,7 +114,6 @@ delegate to each other. More reproductions are on the
 | CALVIN | Panda, PyBullet | One task per episode; policy tool (StarVLA) |
 | Your own | Any | Name your Docker image in a manifest |
 
-Policy and SAM3 services are yours to start; pass `--action-model-url` or `--sam3-url`.
 Preparing each environment: [benchmarks](docs/benchmarks.md).
 
 ## Documentation

@@ -8,7 +8,6 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from types import SimpleNamespace
 from typing import Any
 
 from evoab.apps.workbench import benchmarks
@@ -72,8 +71,6 @@ def _benchmarks(args) -> None:
         print("\nTasks of a benchmark:  evoab benchmarks tasks BENCHMARK")
     elif args.action == "tasks":
         _tasks(args)
-    elif args.action == "previews":
-        _previews(args.benchmark)
     elif args.action == "check":
         result = benchmarks.system_check()
         if args.json:
@@ -118,20 +115,6 @@ def _tasks(args) -> None:
     print(f"\nRun one:  evoab run --benchmark {args.benchmark} --task {tasks[0]['task']} --model MODEL")
 
 
-def _previews(benchmark: str) -> None:
-    from evoab.envs import apply_target
-    from evoab.envs.docker.config import adapter_for
-    from evoab.envs.docker.runtime import read_runtime
-    args = SimpleNamespace(benchmark=benchmark, task=None, command="images", cache_dir=None)
-    apply_target(args)
-    adapter = adapter_for(args)
-    download = getattr(adapter, "prepare_previews", None)
-    if download is None:
-        raise ValueError(f"{benchmark} has no expert previews")
-    download(read_runtime(args, adapter.recipe(args)))
-    print(f"{benchmark}: expert previews downloaded")
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="evoab", allow_abbrev=False)
     common = argparse.ArgumentParser(add_help=False)
@@ -148,9 +131,6 @@ def build_parser() -> argparse.ArgumentParser:
     choice = p.add_mutually_exclusive_group()
     choice.add_argument("--suite", help="Tasks of this suite, e.g. libero_spatial")
     choice.add_argument("--all", action="store_true", help="Every task, without the suite overview")
-    p.set_defaults(handler=_benchmarks)
-    p = bm.add_parser("previews", parents=[common], help="Download optional expert preview videos (LIBERO-PRO)")
-    p.add_argument("benchmark")
     p.set_defaults(handler=_benchmarks)
     p = bm.add_parser("check", parents=[common], help="Check Docker, GPU containers, disk and OpenAI client for deployment")
     p.set_defaults(handler=_benchmarks)
