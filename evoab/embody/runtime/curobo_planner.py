@@ -173,107 +173,131 @@ def _map_curobo_failure(status: str) -> str:
 
 
 def _build_curobo_arm_backend(side: str, arm_cfg: CuRoboArmConfig, config: CuRoboConfig) -> ArmPlannerBackend:
-    """Lazily import torch and cuRobo and construct a GPU-backed arm backend."""
+    """Lazily import torch and cuRobo 2.0 and construct a GPU-backed arm backend."""
     try:
         import torch
-        from curobo.types.base import TensorDeviceType
-        from curobo.types.math import Pose as CuRoboPose
-        from curobo.types.robot import JointState
-        from curobo.util_file import load_yaml
-        from curobo.wrap.reacher.ik_solver import IKSolver, IKSolverConfig
-        from curobo.wrap.reacher.motion_gen import MotionGen, MotionGenConfig, MotionGenPlanConfig
+        from curobo.config_io import load_yaml
+        from curobo.inverse_kinematics import InverseKinematics, InverseKinematicsCfg
+        from curobo.motion_planner import MotionPlanner as CuRoboNativeMotionPlanner
+        from curobo.motion_planner import MotionPlannerCfg
+        from curobo.scene import Cuboid, Scene
+        from curobo.types import DeviceCfg, GoalToolPose, JointState, Pose as CuRoboPose
     except ImportError as error:
         raise RuntimeError(
-            "cuRobo motion planner requires NVIDIA CUDA, PyTorch, and curobo installed on the robot host"
+            "cuRobo motion planner requires NVIDIA CUDA, PyTorch, and cuRobo 2.0 installed on the robot host"
         ) from error
 
     torch_dtype = torch.float32 if config.dtype == "float32" else torch.float16
-    tensor_args = TensorDeviceType(device=torch.device(config.device), dtype=torch_dtype)
+    device_cfg = DeviceCfg(device=torch.device(config.device), dtype=torch_dtype)
 
     robot_yaml = load_yaml(str(arm_cfg.robot_config_path))
-    robot_dict = robot_yaml.get("robot_cfg", robot_yaml)
+    robot_dict = dict(robot_yaml.get("robot_cfg", robot_yaml))
     kinematics_cfg = dict(robot_dict.get("kinematics", {}))
     if arm_cfg.urdf_path is not None:
         kinematics_cfg["urdf_path"] = str(arm_cfg.urdf_path)
+    elif "urdf_path" in kinematics_cfg:
+        raw_urdf = Path(str(kinematics_cfg["urdf_path"])).expanduser()
+        if not raw_urdf.is_absolute():
+            candidate = (arm_cfg.robot_config_path.parent / raw_urdf).resolve()
+            if candidate.is_file():
+                kinematics_cfg["urdf_path"] = str(candidate)
     if arm_cfg.base_link is not None:
         kinematics_cfg["base_link"] = arm_cfg.base_link
     if arm_cfg.ee_link is not None:
-        kinematics_cfg["ee_link"] = arm_cfg.ee_link
+        kinematics_cfg["tool_frames"] = [arm_cfg.ee_link]
     if arm_cfg.joint_names is not None:
         cspace = dict(kinematics_cfg.get("cspace", {}))
         cspace["joint_names"] = list(arm_cfg.joint_names)
         kinematics_cfg["cspace"] = cspace
-    robot_dict = {**robot_dict, "kinematics": kinematics_cfg}
+    robot_dict = {"robot_cfg": {**robot_dict, "kinematics": kinematics_cfg}}
 
-    world_dict: dict[str, Any] = {}
+    scene_model: Any = None
+    cuboids: list[Any] = []
     if config.world_config_path is not None:
-        world_dict = dict(load_yaml(str(config.world_config_path)))
+        world_yaml = dict(load_yaml(str(config.world_config_path)))
+        for name, item in (world_yaml.get("cuboid") or {}).items():
+            cuboids.append(Cuboid(name=str(name), dims=list(item["dims"]), pose=list(item["pose"])))
     extra_world = config.build_world_dict()
-    if extra_world:
-        merged_cuboids = dict(world_dict.get("cuboid", {}))
-        merged_cuboids.update(extra_world.get("cuboid", {}))
-        world_dict["cuboid"] = merged_cuboids
-    world_arg = world_dict if world_dict else None
+    for name, item in (extra_world.get("cuboid") or {}).items():
+        cuboids.append(Cuboid(name=str(name), dims=list(item["dims"]), pose=list(item["pose"])))
+    if cuboids:
+        scene_model = Scene(cuboid=cuboids)
 
-    ik_cfg = IKSolverConfig.load_from_robot_config(
-        robot_dict,
-        world_model=world_arg,
-        tensor_args=tensor_args,
-        num_seeds=config.num_ik_seeds,
-        position_threshold=config.position_threshold_m,
-        rotation_threshold=config.rotation_threshold_rad,
+    ik_cfg = InverseKinematicsCfg.create(
+        robot=robot_dict,
+        scene_model=scene_model,
         self_collision_check=config.self_collision_check,
+        device_cfg=device_cfg,
+        num_seeds=config.num_ik_seeds,
+        position_tolerance=config.position_threshold_m,
+        orientation_tolerance=config.rotation_threshold_rad,
         use_cuda_graph=config.use_cuda_graph,
     )
-    ik_solver = IKSolver(ik_cfg)
+    ik_solver = InverseKinematics(ik_cfg)
 
-    mg_cfg = MotionGenConfig.load_from_robot_config(
-        robot_dict,
-        world_model=world_arg,
-        tensor_args=tensor_args,
+    mp_cfg = MotionPlannerCfg.create(
+        robot=robot_dict,
+        scene_model=scene_model,
+        self_collision_check=config.self_collision_check,
+        device_cfg=device_cfg,
         num_ik_seeds=config.num_ik_seeds,
         num_trajopt_seeds=config.num_trajopt_seeds,
-        num_graph_seeds=config.num_graph_seeds,
-        interpolation_dt=config.interpolation_dt,
-        self_collision_check=config.self_collision_check,
+        position_tolerance=config.position_threshold_m,
+        orientation_tolerance=config.rotation_threshold_rad,
         use_cuda_graph=config.use_cuda_graph,
-        position_threshold=config.position_threshold_m,
-        rotation_threshold=config.rotation_threshold_rad,
     )
-    motion_gen = MotionGen(mg_cfg)
+    if getattr(mp_cfg, "trajopt_solver_cfg", None) is not None and hasattr(mp_cfg.trajopt_solver_cfg, "interpolation_dt"):
+        mp_cfg.trajopt_solver_cfg.interpolation_dt = float(config.interpolation_dt)
+    motion_planner = CuRoboNativeMotionPlanner(mp_cfg)
     if config.warmup:
-        motion_gen.warmup()
+        motion_planner.warmup(enable_graph=True, num_warmup_iterations=2)
 
-    plan_cfg = MotionGenPlanConfig(
-        max_attempts=config.max_plan_attempts,
-        enable_graph=True,
-        enable_graph_attempt=2,
-    )
+    tool_frame = ik_solver.tool_frames[0]
+    joint_names = list(ik_solver.joint_names)
 
     class _NativeCuRoboArmBackend:
-        def _to_curobo_pose(self, target: Pose) -> Any:
-            pos = torch.tensor([list(target.position)], device=tensor_args.device, dtype=tensor_args.dtype)
-            quat = torch.tensor([list(target.quaternion)], device=tensor_args.device, dtype=tensor_args.dtype)
-            return CuRoboPose(position=pos, quaternion=quat)
+        def _to_goal_tool_pose(self, target: Pose) -> Any:
+            pos = torch.tensor([[list(target.position)]], device=device_cfg.device, dtype=device_cfg.dtype).reshape(1, 3)
+            quat = torch.tensor([[list(target.quaternion)]], device=device_cfg.device, dtype=device_cfg.dtype).reshape(1, 4)
+            return GoalToolPose.from_poses({tool_frame: CuRoboPose(position=pos, quaternion=quat)}, num_goalset=1)
+
+        def _to_joint_state(self, joints: list[float]) -> Any:
+            q = torch.tensor([joints], device=device_cfg.device, dtype=device_cfg.dtype)
+            return JointState.from_position(q, joint_names=joint_names)
 
         def fk(self, joints: list[float]) -> Pose:
-            q = torch.tensor([joints], device=tensor_args.device, dtype=tensor_args.dtype)
-            state = ik_solver.fk(q)
-            pos = state.ee_position[0].detach().cpu().tolist()
-            quat = state.ee_quaternion[0].detach().cpu().tolist()
-            return Pose(position=(float(pos[0]), float(pos[1]), float(pos[2])),
-                        quaternion=(float(quat[0]), float(quat[1]), float(quat[2]), float(quat[3])))
+            state = ik_solver.compute_kinematics(self._to_joint_state(joints))
+            pos = state.tool_poses.position.reshape(-1, 3)[0].detach().cpu().tolist()
+            quat = state.tool_poses.quaternion.reshape(-1, 4)[0].detach().cpu().tolist()
+            return Pose(
+                position=(float(pos[0]), float(pos[1]), float(pos[2])),
+                quaternion=(float(quat[0]), float(quat[1]), float(quat[2]), float(quat[3])),
+            )
 
         def solve_ik(self, seed_joints: list[float], target: Pose) -> ArmIKResult:
-            goal = self._to_curobo_pose(target)
-            retract = torch.tensor([seed_joints], device=tensor_args.device, dtype=tensor_args.dtype)
-            result = ik_solver.solve_single(goal, retract_config=retract)
-            ok = bool(result.success.item())
-            pos_err = float(result.position_error.item()) if getattr(result, "position_error", None) is not None else None
-            rot_err = float(result.rotation_error.item()) if getattr(result, "rotation_error", None) is not None else None
+            goal = self._to_goal_tool_pose(target)
+            current_state = self._to_joint_state(seed_joints)
+            result = ik_solver.solve_pose(goal, current_state=current_state)
+            ok = bool(result.success.any().item())
+            pos_err = float(result.position_error.reshape(-1)[0].item()) if getattr(result, "position_error", None) is not None else None
+            rot_err = float(result.rotation_error.reshape(-1)[0].item()) if getattr(result, "rotation_error", None) is not None else None
             if not ok:
-                return ArmIKResult(success=False, reason="ik_no_solution", position_error_m=pos_err, rotation_error_rad=rot_err)
-            sol = result.solution[0].detach().cpu().tolist()
+                reason = "ik_no_solution"
+                metrics = getattr(result, "metrics", None)
+                if metrics is not None:
+                    sc = getattr(metrics, "self_collision_cost", None)
+                    wc = getattr(metrics, "primitive_collision_cost", None)
+                    if sc is not None and float(sc.min().item()) > 0.0:
+                        reason = "self_collision"
+                    elif wc is not None and float(wc.min().item()) > 0.0:
+                        reason = "obstacle_collision"
+                return ArmIKResult(
+                    success=False,
+                    reason=reason,
+                    position_error_m=pos_err,
+                    rotation_error_rad=rot_err,
+                )
+            sol = result.js_solution.position.reshape(-1, len(joint_names))[0].detach().cpu().tolist()
             return ArmIKResult(
                 success=True,
                 joints=[float(v) for v in sol],
@@ -283,23 +307,42 @@ def _build_curobo_arm_backend(side: str, arm_cfg: CuRoboArmConfig, config: CuRob
 
         def plan_single(self, start_joints: list[float], target: Pose) -> ArmPlanResult:
             t0 = time.monotonic()
-            q = torch.tensor([start_joints], device=tensor_args.device, dtype=tensor_args.dtype)
-            start_state = JointState.from_position(q)
-            goal = self._to_curobo_pose(target)
-            result = motion_gen.plan_single(start_state, goal, plan_cfg)
+            start_state = self._to_joint_state(start_joints)
+            goal = self._to_goal_tool_pose(target)
+            result = motion_planner.plan_pose(
+                goal,
+                start_state,
+                max_attempts=config.max_plan_attempts,
+                enable_graph_attempt=1,
+            )
             elapsed = time.monotonic() - t0
-            ok = bool(result.success.item())
+            ok = result is not None and result.success is not None and bool(result.success.any().item())
             if not ok:
-                raw_status = str(getattr(result, "status", "planning_failed"))
+                raw_status = str(getattr(result, "status", "planning_failed")) if result is not None else "planning_failed"
+                reason = _map_curobo_failure(raw_status)
+                if reason == "planning_failed":
+                    # Fall back to IK diagnostics to distinguish collision vs unreachable.
+                    ik_diag = self.solve_ik(start_joints, target)
+                    if not ik_diag.success and ik_diag.reason is not None:
+                        reason = ik_diag.reason
                 return ArmPlanResult(
                     success=False,
-                    reason=_map_curobo_failure(raw_status),
-                    message=f"cuRobo MotionGen failed for arm {side!r}: {raw_status}",
+                    reason=reason,
+                    message=f"cuRobo MotionPlanner failed for arm {side!r}: {raw_status}",
                     planning_time_s=elapsed,
                 )
             plan = result.get_interpolated_plan()
-            positions = plan.position.detach().cpu().tolist()
-            dt = float(getattr(result, "interpolation_dt", config.interpolation_dt))
+            positions = plan.position.reshape(-1, len(joint_names)).detach().cpu().tolist()
+            dt = float(
+                getattr(
+                    getattr(motion_planner, "trajopt_solver", None),
+                    "config",
+                    None,
+                ).interpolation_dt
+                if getattr(getattr(motion_planner, "trajopt_solver", None), "config", None) is not None
+                and hasattr(motion_planner.trajopt_solver.config, "interpolation_dt")
+                else config.interpolation_dt
+            )
             return ArmPlanResult(
                 success=True,
                 trajectory=[[float(v) for v in row] for row in positions],
@@ -308,7 +351,10 @@ def _build_curobo_arm_backend(side: str, arm_cfg: CuRoboArmConfig, config: CuRob
             )
 
         def close(self) -> None:
-            return None
+            for obj in (motion_planner, ik_solver):
+                destroy = getattr(obj, "destroy", None)
+                if callable(destroy):
+                    destroy()
 
     return _NativeCuRoboArmBackend()
 

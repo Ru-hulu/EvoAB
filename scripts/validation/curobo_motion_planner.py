@@ -13,6 +13,12 @@ import unittest
 
 import uvicorn
 
+from evoab.embody.openarm.curobo_config import (
+    build_openarm_curobo_robot_cfg,
+    capsule_to_spheres,
+    export_openarm_curobo_templates,
+    openarm_curobo_template_path,
+)
 from evoab.embody.openarm.dora_driver import OpenArmDoraConfig, OpenArmDoraDriver
 from evoab.embody.openarm.hardware_server import (
     OpenArmHardwareConfig,
@@ -594,6 +600,41 @@ pose = [0.0, 0.0, 0.3, 1.0, 0.0, 0.0, 0.0]
         assert failure is not None
         self.assertEqual(failure.arm, "left")
         self.assertEqual(failure.reason, "obstacle_collision")
+
+    def test_openarm_curobo_templates_match_capsule_geometry(self):
+        import yaml
+
+        for side in ("left", "right"):
+            template_path = openarm_curobo_template_path(side)
+            self.assertTrue(template_path.is_file(), f"Missing template {template_path}")
+            loaded = yaml.safe_load(template_path.read_text(encoding="utf-8"))
+            generated = build_openarm_curobo_robot_cfg(side)
+            self.assertEqual(loaded, generated)
+            kin = loaded["robot_cfg"]["kinematics"]
+            self.assertEqual(kin["base_link"], f"openarm_{side}_base_link")
+            self.assertEqual(kin["tool_frames"], [f"openarm_{side}_ee_base_link"])
+            self.assertEqual(len(kin["cspace"]["joint_names"]), 7)
+            self.assertEqual(len(kin["collision_link_names"]), 8)
+            for link in kin["collision_link_names"]:
+                spheres = kin["collision_spheres"][link]
+                self.assertGreaterEqual(len(spheres), 1)
+                for sphere in spheres:
+                    self.assertEqual(len(sphere["center"]), 3)
+                    self.assertGreater(sphere["radius"], 0.0)
+            self.assertIn(f"openarm_{side}_link2", kin["self_collision_ignore"][f"openarm_{side}_base_link"])
+
+        left_cfg = build_openarm_curobo_robot_cfg("left")["robot_cfg"]["kinematics"]
+        right_cfg = build_openarm_curobo_robot_cfg("right")["robot_cfg"]["kinematics"]
+        # Mirrored base_link sphere Y coordinates must be opposite in sign.
+        left_y = left_cfg["collision_spheres"]["openarm_left_base_link"][0]["center"][1]
+        right_y = right_cfg["collision_spheres"]["openarm_right_base_link"][0]["center"][1]
+        self.assertAlmostEqual(left_y, -right_y, places=6)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            written = export_openarm_curobo_templates(Path(tmp), urdf_path="custom/openarm.urdf")
+            self.assertEqual(set(written), {"left", "right"})
+            exported = yaml.safe_load(written["left"].read_text(encoding="utf-8"))
+            self.assertEqual(exported["robot_cfg"]["kinematics"]["urdf_path"], "custom/openarm.urdf")
 
     def test_missing_curobo_raises_clear_runtime_error_at_instantiation(self):
         cfg = CuRoboConfig(

@@ -58,7 +58,7 @@ include = ["evoab*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-"evoab.embody.openarm" = ["*.toml", "Dockerfile", "*.sdf"]
+"evoab.embody.openarm" = ["*.toml", "Dockerfile", "*.sdf", "curobo/*.yml"]
 "evoab" = ["py.typed"]
 "evoab.resources" = ["prompts/**/*.md"]
 "evoab.envs.libero" = ["deployment.toml", "container.toml"]
