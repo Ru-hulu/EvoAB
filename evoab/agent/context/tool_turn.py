@@ -51,10 +51,19 @@ def _format_arm_state(
     if isinstance(frame, str) and frame:
         entry["control_frame"] = frame
     control_pose = arm_data.get("control_pose")
-    if isinstance(control_pose, Mapping) and "position" in control_pose and "quaternion" in control_pose:
+    if isinstance(control_pose, Mapping) and "position_m" in control_pose and "rpy_rad" in control_pose:
         entry["pose"] = {
-            "position_m": control_pose["position"],
-            "quaternion_wxyz": control_pose["quaternion"],
+            "position_m": list(control_pose["position_m"]),
+            "rpy_rad": list(control_pose["rpy_rad"]),
+        }
+    elif isinstance(control_pose, Mapping) and "position" in control_pose and "quaternion" in control_pose:
+        from evoab.tools.gripper.pose import quaternion_to_rpy
+
+        rpy = [round(float(v), 5) or 0.0 for v in quaternion_to_rpy(control_pose["quaternion"]).tolist()]
+        pos = [round(float(v), 5) or 0.0 for v in control_pose["position"]]
+        entry["pose"] = {
+            "position_m": pos,
+            "rpy_rad": rpy,
         }
     else:
         compact_pose = arm_data.get("pose")

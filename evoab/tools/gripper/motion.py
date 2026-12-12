@@ -180,14 +180,11 @@ class PoseTracker:
         return {
             "target_pose": [*self.target_xyz.tolist(), *quaternion_to_rpy(self.target_quaternion).tolist()],
             "actual_pose": [*self.position(self.previous).tolist(), *quaternion_to_rpy(self.previous[3:]).tolist()],
-            "target_position": self.target_xyz.tolist(), "target_quaternion": self.target_quaternion.tolist(),
-            "actual_position": self.position(self.previous).tolist(), "actual_quaternion": self.previous[3:].tolist(),
             "position_error_m": self.position_error, "orientation_error_rad": self.orientation_error,
             "position_tolerance_m": self.parameters.position_tolerance_m,
             "orientation_tolerance_rad": self.parameters.orientation_tolerance_rad,
             "pose_reached": self.reached,
-            "execution_target_position": self.execution_xyz.tolist(),
-            "execution_target_quaternion": self.execution_quaternion.tolist(),
+            "execution_target_pose": [*self.execution_xyz.tolist(), *quaternion_to_rpy(self.execution_quaternion).tolist()],
         }
 
 

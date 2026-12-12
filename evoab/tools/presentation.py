@@ -4,6 +4,12 @@ from __future__ import annotations
 from typing import Any
 
 
+def _quat_to_rpy_list(value: Any) -> list[float]:
+    from evoab.tools.gripper.pose import quaternion_to_rpy
+
+    return quaternion_to_rpy(value).tolist()
+
+
 def round_physical(value):
     """Copy physical values with at most five decimal places and positive zero."""
     if isinstance(value, float):
@@ -23,8 +29,17 @@ def state_for_model(state):
         if group in result:
             result[group] = round_physical(result[group])
     for arm in result["arms"].values():
-        for key in ("control_pose", "joints", "gripper", "gripper_command"):
-            arm[key] = round_physical(arm[key])
+        control_pose = arm.get("control_pose")
+        if isinstance(control_pose, dict) and "position" in control_pose and "quaternion" in control_pose:
+            arm["control_pose"] = {
+                "position_m": round_physical(list(control_pose["position"])),
+                "rpy_rad": round_physical(_quat_to_rpy_list(control_pose["quaternion"])),
+            }
+        elif control_pose is not None:
+            arm["control_pose"] = round_physical(control_pose)
+        for key in ("joints", "gripper", "gripper_command"):
+            if key in arm:
+                arm[key] = round_physical(arm[key])
         metadata = arm.get("metadata")
         if isinstance(metadata, dict):
             metadata.pop("T_world_from_root", None)
@@ -49,8 +64,7 @@ _ARM_FEEDBACK_KEYS = (
     "actual_pose",
     "position_error_m",
     "orientation_error_rad",
-    "execution_target_position",
-    "execution_target_quaternion",
+    "execution_target_pose",
     "opening_reached",
     "opening_status",
     "actual_opening_m",
@@ -59,11 +73,28 @@ _ARM_FEEDBACK_KEYS = (
 )
 
 
+def _pose_to_rpy6(value: Any) -> Any:
+    if isinstance(value, dict) and "position" in value and "quaternion" in value:
+        return [*value["position"], *_quat_to_rpy_list(value["quaternion"])]
+    return value
+
+
+def _compact_nearest_pose(value: Any) -> Any:
+    if not isinstance(value, dict):
+        return value
+    return {k: v for k, v in value.items() if k != "quaternion_wxyz"}
+
+
 def _compact_goal_recovery(recovery: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key in ("arm", "found", "pose", "nearest_feasible_pose"):
         if recovery.get(key) is not None:
-            out[key] = recovery[key]
+            val = recovery[key]
+            if key == "pose":
+                val = _pose_to_rpy6(val)
+            elif key == "nearest_feasible_pose":
+                val = _compact_nearest_pose(val)
+            out[key] = val
     diagnostics = recovery.get("diagnostics")
     trigger = recovery.get("trigger")
     reason = (
@@ -73,7 +104,7 @@ def _compact_goal_recovery(recovery: dict[str, Any]) -> dict[str, Any]:
     if reason:
         out["reason"] = reason
     if "nearest_feasible_pose" not in out and isinstance(diagnostics, dict) and diagnostics.get("nearest_feasible_pose") is not None:
-        out["nearest_feasible_pose"] = diagnostics["nearest_feasible_pose"]
+        out["nearest_feasible_pose"] = _compact_nearest_pose(diagnostics["nearest_feasible_pose"])
     return out
 
 
@@ -85,7 +116,7 @@ def _compact_stop_evidence(evidence: Any, *, has_recovery_pose: bool = False) ->
         if evidence.get(key) is not None:
             out[key] = evidence[key]
     if not has_recovery_pose and evidence.get("nearest_feasible_pose") is not None:
-        out["nearest_feasible_pose"] = evidence["nearest_feasible_pose"]
+        out["nearest_feasible_pose"] = _compact_nearest_pose(evidence["nearest_feasible_pose"])
     return out or None
 
 

@@ -413,7 +413,8 @@ class ToolContextTests(unittest.TestCase):
         self.assertEqual(state["state_version"], 5)
         self.assertEqual(state["arms"]["right"]["control_frame"], "base_link")
         self.assertEqual(state["arms"]["right"]["pose"]["position_m"], [0.35, -0.05, 0.85])
-        self.assertEqual(state["arms"]["right"]["pose"]["quaternion_wxyz"], [1.0, 0.0, 0.0, 0.0])
+        self.assertEqual(state["arms"]["right"]["pose"]["rpy_rad"], [0.0, 0.0, 0.0])
+        self.assertNotIn("quaternion_wxyz", state["arms"]["right"]["pose"])
         self.assertEqual(state["arms"]["right"]["gripper"]["opening_m"], 0.052)
 
         fixture = Environment("libero")
@@ -795,11 +796,21 @@ class ToolContextTests(unittest.TestCase):
         fb = feedback_for_model({
             "targets_reached": False, "stop_reason": "planning_rejected", "steps_executed": 0,
             "ik_statistics": {"solver_calls": 99}, "motion_parameters": {"max_step_m": 0.04},
+            "arms": {"left": {
+                "pose_reached": False,
+                "actual_pose": [0.1, 0.2, 0.3, 0.0, 1.57, 0.0],
+                "execution_target_pose": [0.15, 0.2, 0.3, 0.0, 1.57, 0.0],
+                "execution_target_quaternion": [0.70711, 0.0, 0.70711, 0.0],
+            }},
             "goal_recovery": {
                 "arm": "left", "found": False,
+                "pose": {"position": [0.1, 0.2, 0.3], "quaternion": [0.70710678, 0.0, 0.0, 0.70710678]},
                 "trigger": {"reason": "ik_candidate_rejected", "arms": {"left": {"recovery": {"seed_budget": 128}}}},
                 "diagnostics": {"reason": "no_feasible_goal", "constraint_evaluations": 4795,
-                                "nearest_feasible_pose": {"pose": [0.1, 0.2, 0.3, 0.0, 1.57, 0.0]}},
+                                "nearest_feasible_pose": {
+                                    "pose": [0.1, 0.2, 0.3, 0.0, 1.57, 0.0],
+                                    "quaternion_wxyz": [0.70711, 0.0, 0.70711, 0.0],
+                                }},
             },
             "stop_evidence": {"reason": "ik_candidate_rejected", "arm": "left",
                               "nearest_feasible_pose": {"pose": [0.1, 0.2, 0.3, 0.0, 1.57, 0.0]}},
@@ -807,16 +818,22 @@ class ToolContextTests(unittest.TestCase):
         self.assertNotIn("ik_statistics", fb)
         self.assertNotIn("motion_parameters", fb)
         self.assertNotIn("constraint_evaluations", json.dumps(fb))
+        self.assertEqual(fb["arms"]["left"]["execution_target_pose"], [0.15, 0.2, 0.3, 0.0, 1.57, 0.0])
+        self.assertNotIn("execution_target_quaternion", fb["arms"]["left"])
+        self.assertEqual(fb["goal_recovery"]["pose"], [0.1, 0.2, 0.3, 0.0, 0.0, 1.5708])
         self.assertEqual(fb["goal_recovery"]["nearest_feasible_pose"]["pose"], [0.1, 0.2, 0.3, 0.0, 1.57, 0.0])
+        self.assertNotIn("quaternion_wxyz", fb["goal_recovery"]["nearest_feasible_pose"])
         self.assertNotIn("nearest_feasible_pose", fb["stop_evidence"])
 
         st = state_for_model({
-            "arms": {"left": {"control_pose": {"position": [0.0, 0.0, 0.0], "quaternion": [1.0, 0.0, 0.0, 0.0]},
+            "arms": {"left": {"control_pose": {"position": [0.0, 0.0, 0.0], "quaternion": [0.70710678, 0.0, 0.0, 0.70710678]},
                               "joints": [0.0], "gripper": 1.0, "gripper_command": 1.0,
                               "metadata": {"gripper_opening_m": 0.088, "T_world_from_root": [[1, 0, 0, 0]]}}},
             "metadata": {},
         })
         self.assertNotIn("T_world_from_root", st["arms"]["left"]["metadata"])
+        self.assertEqual(st["arms"]["left"]["control_pose"], {"position_m": [0.0, 0.0, 0.0], "rpy_rad": [0.0, 0.0, 1.5708]})
+        self.assertNotIn("quaternion", json.dumps(st["arms"]["left"]["control_pose"]))
 
         # Recency cap keeps the 12 newest distinct keys when a model invents too many names.
         many = [

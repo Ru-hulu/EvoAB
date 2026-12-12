@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Unify all model-facing arm pose representations (`robot_state`, `state`, and
+  `move` receipts) to fixed-axis XYZ Euler angles (`position_m` + `rpy_rad` /
+  6D `[x, y, z, roll, pitch, yaw]` in radians) instead of `quaternion_wxyz`:
+  - `state_for_model()` (`evoab/tools/presentation.py`) now converts arm
+    `control_pose` to `{"position_m", "rpy_rad"}` and `_format_arm_state()`
+    (`evoab/agent/context/tool_turn.py`) always emits `position_m` + `rpy_rad`
+    in `robot_state` (`initial_pose` and `now_pose`).
+  - `PoseTracker.feedback()` (`evoab/tools/gripper/motion.py`) and
+    `feedback_for_model()` (`evoab/tools/presentation.py`) replace
+    `execution_target_position`/`execution_target_quaternion` with
+    `execution_target_pose` (6D RPY), convert `goal_recovery.pose` to 6D RPY,
+    and omit `quaternion_wxyz` from `nearest_feasible_pose`.
+  - Updated `move` / `get_robot_status` tool descriptions, `examples/tools/lift.py`,
+    and `docs/guide.md`. Internal wire/service contracts remain `Pose(position,
+    quaternion)`.
+
 - Maintain a compact append-only cross-turn intent/outcome history (`T{i} Intent`
   / `T{i} Result`) alongside the single-turn sliding window:
   - Added two concise runtime prompt rules (`resources/prompts/runtime/common.md`)
