@@ -12,7 +12,12 @@ from evoab.embody.openarm import HARDWARE
 from evoab.embody.openarm.cameras import OpenArmCameraConfig, OpenArmCameraDriver
 from evoab.embody.openarm.dora_driver import OpenArmDoraConfig, OpenArmDoraDriver
 from evoab.embody.openarm.kinematics import OpenArmDualKinematics
-from evoab.embody.runtime import RobotEpisodeAdapter, run_episode_server
+from evoab.embody.runtime import (
+    CuRoboConfig,
+    CuRoboMotionPlanner,
+    RobotEpisodeAdapter,
+    run_episode_server,
+)
 
 DEFAULT_PORT = 18792
 
@@ -24,6 +29,7 @@ class OpenArmHardwareConfig(BaseModel):
 
     arms: OpenArmDoraConfig
     cameras: list[OpenArmCameraConfig] = Field(default_factory=list)
+    planner: CuRoboConfig | None = None
 
 
 def load_hardware_config(path: Path) -> OpenArmHardwareConfig:
@@ -32,7 +38,12 @@ def load_hardware_config(path: Path) -> OpenArmHardwareConfig:
     stage_dir = config.arms.stage_dir.expanduser()
     if not stage_dir.is_absolute():
         stage_dir = (path.parent / stage_dir).resolve()
-    return config.model_copy(update={"arms": config.arms.model_copy(update={"stage_dir": stage_dir})})
+    updates: dict[str, object] = {
+        "arms": config.arms.model_copy(update={"stage_dir": stage_dir}),
+    }
+    if config.planner is not None:
+        updates["planner"] = config.planner.resolve_paths(path.parent)
+    return config.model_copy(update=updates)
 
 
 def build_openarm_hardware_adapter(
@@ -43,20 +54,35 @@ def build_openarm_hardware_adapter(
     instruction: str,
     allow_motion: bool,
     kinematics=None,
+    planner=None,
     cameras=None,
 ) -> RobotEpisodeAdapter:
     driver = OpenArmDoraDriver(config.arms)
-    camera_driver = cameras if cameras is not None else (
-        OpenArmCameraDriver(config.cameras) if config.cameras else None
-    )
-    kinematics_model = kinematics if kinematics is not None else OpenArmDualKinematics(config.arms.sides)
+    camera_driver = None
+    planner_model = None
     try:
+        camera_driver = cameras if cameras is not None else (
+            OpenArmCameraDriver(config.cameras) if config.cameras else None
+        )
+        planner_model = planner if planner is not None else (
+            CuRoboMotionPlanner(config.planner) if config.planner is not None else None
+        )
+        kinematics_model = kinematics if kinematics is not None else (
+            planner_model
+            if (
+                planner_model is not None
+                and callable(getattr(planner_model, "fk", None))
+                and callable(getattr(planner_model, "check_joint_pose_path", None))
+            )
+            else OpenArmDualKinematics(config.arms.sides)
+        )
         return RobotEpisodeAdapter(
             driver,
             episode_id=episode_id,
             task=task,
             instruction=instruction,
             kinematics=kinematics_model,
+            planner=planner_model,
             cameras=camera_driver,
             workspace=config.arms.workspace,
             feedback_max_age_s=config.arms.feedback_max_age_s,
@@ -73,7 +99,12 @@ def build_openarm_hardware_adapter(
             if camera_driver is not None:
                 camera_driver.close()
         finally:
-            driver.close()
+            try:
+                close_planner = getattr(planner_model, "close", None)
+                if callable(close_planner):
+                    close_planner()
+            finally:
+                driver.close()
         raise
 
 
