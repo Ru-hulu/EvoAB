@@ -175,6 +175,28 @@ class DriverPathCommand(BaseModel):
 
     waypoints: list[DriverStepCommand] = Field(min_length=1)
     min_duration_s: FiniteFloat | None = Field(default=None, ge=0)
+    dt_s: FiniteFloat | None = Field(default=None, gt=0)
+
+
+class PlannedPath(BaseModel):
+    """Collision-free joint-space trajectory returned by a Plane C MotionPlanner."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    waypoints: list[dict[str, list[FiniteFloat]]] = Field(min_length=1)
+    dt_s: FiniteFloat | None = Field(default=None, gt=0)
+    diagnostics: dict[str, Any] = Field(default_factory=dict)
+
+
+class PlanningFailure(BaseModel):
+    """Structured preflight refusal returned when whole-path motion planning fails."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    reason: str = Field(min_length=1)
+    arm: str | None = None
+    message: str | None = None
+    diagnostics: dict[str, Any] = Field(default_factory=dict)
 
 
 class DriverReceipt(BaseModel):
@@ -218,6 +240,21 @@ def rejected_ik_step(failure: PosePathFailure, state: EnvironmentState) -> StepR
             "reason": failure.reason,
             "arms": {failure.arm: {"ik_status": failure.reason, **arm_evidence}},
         },
+    )
+
+
+def rejected_plan_path(failure: PlanningFailure, state: EnvironmentState) -> StepReceipt:
+    """Format a whole-path motion planning refusal as a non-mutating StepReceipt."""
+    diagnostics: dict[str, Any] = {"reason": failure.reason, **failure.diagnostics}
+    if failure.arm is not None:
+        diagnostics["arm"] = failure.arm
+    if failure.message is not None:
+        diagnostics["message"] = failure.message
+    return StepReceipt(
+        accepted=False,
+        state=state,
+        execution_outcome="none",
+        diagnostics=diagnostics,
     )
 
 

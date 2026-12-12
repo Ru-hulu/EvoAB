@@ -16,6 +16,7 @@ from evoab.embody.runtime.contracts import (
     ArmTopology,
     ControllerHealth,
     DispatchRefused,
+    DriverPathCommand,
     DriverReceipt,
     DriverStepCommand,
     RobotSample,
@@ -40,7 +41,9 @@ class OpenArmDoraConfig(BaseModel):
     stage_dir: Path
     sides: tuple[Literal["left", "right"], ...] = ("left", "right")
     control_frame: str = Field(default="arm_origin", min_length=1)
+    motion_execution: Literal["stepwise", "wholepath"] = "stepwise"
     control_period_s: FiniteFloat = Field(default=0.2, ge=0.05, le=2.0)
+    path_waypoint_period_s: FiniteFloat = Field(default=0.04, ge=0.01, le=1.0)
     feedback_max_age_s: FiniteFloat = Field(default=0.5, gt=0.05, le=5.0)
     settle_timeout_s: FiniteFloat = Field(default=1.5, ge=0.1, le=10.0)
     poll_interval_s: FiniteFloat = Field(default=0.02, ge=0.005, le=0.2)
@@ -101,7 +104,7 @@ class OpenArmDoraDriver:
             control_frequency_hz=1.0 / self.config.control_period_s,
             max_episode_steps=self.config.max_episode_steps,
             physical_hardware=True,
-            motion_execution="stepwise",
+            motion_execution=self.config.motion_execution,
             max_step_m=self.config.max_step_m,
             max_step_rad=self.config.max_step_rad,
             max_joint_step_rad=self.config.max_joint_step_rad,
@@ -119,8 +122,14 @@ class OpenArmDoraDriver:
                 "finish_statuses": ["success", "failure", "give_up"],
                 "robot_prompt": (
                     f"You control a PHYSICAL OpenArm 2.0 robot in {self.config.control_frame}. "
-                    f"Command small bounded steps (<= {self.config.max_step_m:g} m, <= {self.config.max_step_rad:g} rad) "
-                    "and inspect feedback.stop_reason and actual_pose after each move."
+                    + (
+                        "Plan collision-free whole-path arm motions and inspect feedback.stop_reason and actual_pose after each move."
+                        if self.config.motion_execution == "wholepath"
+                        else (
+                            f"Command small bounded steps (<= {self.config.max_step_m:g} m, <= {self.config.max_step_rad:g} rad) "
+                            "and inspect feedback.stop_reason and actual_pose after each move."
+                        )
+                    )
                 ),
             },
         )
@@ -374,6 +383,171 @@ class OpenArmDoraDriver:
             sample=latest,
             stop_confirmed=stop_confirmed,
             diagnostics={"seq": seq, "settled": settled, "elapsed_s": round(elapsed_s, 4)},
+        )
+
+    def execute_path(self, command: DriverPathCommand) -> DriverReceipt:
+        """Stream a preflighted joint-space trajectory sequentially to the Dora follower."""
+        before = self.read_state(fresh=True)
+        if not before.health.ready:
+            raise DispatchRefused(f"OpenArm controller is not healthy for motion: {before.health.fault}")
+        assert self._epoch is not None
+
+        joint_limit = self.config.max_joint_step_rad * (1.0 + 1e-6)
+        gripper_step = self.config.max_gripper_step_rad * (1.0 - 1e-6)
+        prev_targets: dict[str, list[float]] = {
+            side: [*before.arms[side].joints, float(before.arms[side].metadata["finger_rad"])]
+            for side in self.config.sides
+        }
+        resolved_waypoints: list[dict[str, list[float]]] = []
+        for wp_index, waypoint in enumerate(command.waypoints):
+            wp_joints: dict[str, list[float]] = {}
+            wp_fingers: dict[str, float] = {}
+            max_finger_steps = 1
+            for side in self.config.sides:
+                target = waypoint.arms[side]
+                if target.joints is None or len(target.joints) != 7:
+                    raise DispatchRefused(f"OpenArm {side} path waypoint {wp_index} requires seven joint targets")
+                joints = [float(v) for v in target.joints]
+                if any(abs(v - m) > joint_limit for v, m in zip(joints, prev_targets[side][:7])):
+                    raise DispatchRefused(
+                        f"OpenArm {side} path waypoint {wp_index} exceeds per-step motor limit"
+                    )
+                if wp_index == 0 and side in self._previous_targets and any(
+                    abs(v - p) > joint_limit for v, p in zip(joints, self._previous_targets[side][:7])
+                ):
+                    raise DispatchRefused(f"OpenArm {side} path start jumps from previous command")
+                finger = self.rad_from_opening(target.gripper)
+                finger_delta = abs(finger - prev_targets[side][7])
+                if finger_delta > gripper_step:
+                    max_finger_steps = max(max_finger_steps, math.ceil(finger_delta / gripper_step))
+                wp_joints[side] = joints
+                wp_fingers[side] = finger
+
+            # Move arm joints first (keeping previous finger position) if arm moves and gripper also ramps,
+            # then smoothly step the gripper within max_gripper_step_rad.
+            arm_moved = any(
+                any(abs(a - b) > 1e-9 for a, b in zip(wp_joints[side], prev_targets[side][:7]))
+                for side in self.config.sides
+            )
+            if max_finger_steps == 1:
+                step_targets = {side: [*wp_joints[side], wp_fingers[side]] for side in self.config.sides}
+                resolved_waypoints.append(step_targets)
+                prev_targets = step_targets
+            else:
+                if arm_moved:
+                    arm_only = {side: [*wp_joints[side], prev_targets[side][7]] for side in self.config.sides}
+                    resolved_waypoints.append(arm_only)
+                    prev_targets = arm_only
+                start_fingers = {side: prev_targets[side][7] for side in self.config.sides}
+                for step_idx in range(1, max_finger_steps + 1):
+                    alpha = step_idx / max_finger_steps
+                    finger_step_targets = {
+                        side: [
+                            *wp_joints[side],
+                            start_fingers[side] + (wp_fingers[side] - start_fingers[side]) * alpha,
+                        ]
+                        for side in self.config.sides
+                    }
+                    resolved_waypoints.append(finger_step_targets)
+                    prev_targets = finger_step_targets
+
+        path_start = time.monotonic()
+        total_waypoints = len(resolved_waypoints)
+        step_dt = float(command.dt_s) if command.dt_s is not None else float(self.config.path_waypoint_period_s)
+        latest = before
+        settled = False
+        stop_confirmed = False
+        seq = self._seq
+
+        for wp_index, targets in enumerate(resolved_waypoints):
+            is_final = wp_index == total_waypoints - 1
+            wp_before_measured_at = latest.measured_at
+            self._seq += 1
+            seq = self._seq
+            issued_at = time.time()
+            wp_start = time.monotonic()
+            self._write_move_doc({
+                "epoch": self._epoch,
+                "seq": seq,
+                "issued_at": issued_at,
+                "targets": targets,
+            })
+            self._previous_targets.update(targets)
+
+            pace_deadline = wp_start + step_dt
+            min_final_deadline = max(
+                wp_start + self.config.control_period_s,
+                path_start + (float(command.min_duration_s) if command.min_duration_s is not None else 0.0),
+            )
+            settle_deadline = max(min_final_deadline, wp_start + self.config.settle_timeout_s)
+
+            while True:
+                receipt_doc = self._read_receipt_for(seq)
+                if receipt_doc is not None and receipt_doc.get("accepted") is False:
+                    dispatched = bool(receipt_doc.get("dispatched", False)) or wp_index > 0
+                    reason = str(receipt_doc.get("error") or "Dora operator rejected agent_move request")
+                    if not dispatched:
+                        return DriverReceipt(dispatched=False, accepted=False, error=reason)
+                    self.hold_or_stop()
+                    return DriverReceipt(
+                        dispatched=True,
+                        accepted=False,
+                        sample=latest,
+                        stop_confirmed=bool(receipt_doc.get("stop_confirmed", False)),
+                        execution_outcome="partial",
+                        requires_operator_recovery=bool(receipt_doc.get("requires_operator_recovery", False)),
+                        error=reason,
+                        diagnostics={
+                            "seq": seq,
+                            "completed_waypoints": wp_index,
+                            "total_waypoints": total_waypoints,
+                            "operator_receipt": receipt_doc,
+                        },
+                    )
+
+                latest = self.read_state(fresh=False)
+                if not latest.health.ready:
+                    self.hold_or_stop()
+                    return DriverReceipt(
+                        dispatched=True,
+                        accepted=False,
+                        sample=latest,
+                        stop_confirmed=False,
+                        execution_outcome="partial",
+                        requires_operator_recovery=True,
+                        error=f"OpenArm controller faulted during path waypoint {wp_index}: {latest.health.fault}",
+                        diagnostics={
+                            "seq": seq,
+                            "completed_waypoints": wp_index,
+                            "total_waypoints": total_waypoints,
+                        },
+                    )
+
+                now_mono = time.monotonic()
+                if not is_final:
+                    if now_mono >= pace_deadline:
+                        break
+                else:
+                    fresh_after_dispatch = latest.measured_at > wp_before_measured_at or latest.measured_at >= issued_at
+                    settled, stop_confirmed = self._is_settled(latest, targets)
+                    if fresh_after_dispatch and settled and stop_confirmed and now_mono >= min_final_deadline:
+                        break
+                    if now_mono >= settle_deadline:
+                        break
+                time.sleep(self.config.poll_interval_s)
+
+        elapsed_s = time.monotonic() - path_start
+        return DriverReceipt(
+            dispatched=True,
+            accepted=True,
+            sample=latest,
+            stop_confirmed=stop_confirmed,
+            diagnostics={
+                "seq": seq,
+                "waypoints_executed": total_waypoints,
+                "settled": settled,
+                "elapsed_s": round(elapsed_s, 4),
+            },
         )
 
     def hold_or_stop(self) -> bool:

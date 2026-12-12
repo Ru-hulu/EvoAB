@@ -7,7 +7,14 @@ from typing import Any, Protocol
 from evoab.envs.protocol.contracts import CameraDescription, Pose, PosePathFailure
 from evoab.envs.protocol.snapshots import CameraFrame
 
-from .contracts import DriverReceipt, DriverStepCommand, RobotSample, RobotTopology
+from .contracts import (
+    DriverReceipt,
+    DriverStepCommand,
+    PlannedPath,
+    PlanningFailure,
+    RobotSample,
+    RobotTopology,
+)
 
 
 class MotionDriver(Protocol):
@@ -27,6 +34,19 @@ class KinematicsModel(Protocol):
     def check_joint_pose_path(
         self, joints: dict[str, list[float]], waypoints: list[dict[str, Pose]],
     ) -> PosePathFailure | None: ...
+
+
+class MotionPlanner(Protocol):
+    """Optional Plane C whole-path collision-free trajectory planner (e.g., cuRobo)."""
+
+    def plan_path(
+        self,
+        current_joints: dict[str, list[float]],
+        targets: dict[str, Pose],
+        *,
+        held_joints: dict[str, list[float]] | None = None,
+        max_joint_step_rad: float | None = None,
+    ) -> PlannedPath | PlanningFailure: ...
 
 
 class CameraDriver(Protocol):

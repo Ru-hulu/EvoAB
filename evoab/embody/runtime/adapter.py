@@ -33,13 +33,16 @@ from .contracts import (
     DriverPathCommand,
     DriverReceipt,
     DriverStepCommand,
+    PlannedPath,
+    PlanningFailure,
     RobotSample,
     Workspace,
     rejected_ik_step,
+    rejected_plan_path,
     select_cameras,
     within_pose_step,
 )
-from .protocols import CameraDriver, KinematicsModel, MotionDriver, TaskEvaluator
+from .protocols import CameraDriver, KinematicsModel, MotionDriver, MotionPlanner, TaskEvaluator
 
 
 class RobotEpisodeAdapter:
@@ -63,6 +66,7 @@ class RobotEpisodeAdapter:
         task: str,
         instruction: str,
         kinematics: KinematicsModel | None = None,
+        planner: MotionPlanner | None = None,
         cameras: CameraDriver | None = None,
         evaluator: TaskEvaluator | None = None,
         workspace: Mapping[str, Workspace] | None = None,
@@ -73,6 +77,7 @@ class RobotEpisodeAdapter:
     ) -> None:
         self.driver = driver
         self.kinematics = kinematics
+        self.planner = planner
         self.cameras = cameras
         self.evaluator = evaluator
         self.workspace = dict(workspace or {})
@@ -489,6 +494,40 @@ class RobotEpisodeAdapter:
             held_poses=held_poses,
         )
 
+    def _validate_planned_path(
+        self,
+        plan: PlannedPath,
+        current_joints: dict[str, list[float]],
+    ) -> PlanningFailure | None:
+        expected_arms = set(self._arm_topology)
+        previous = {side: list(joints) for side, joints in current_joints.items()}
+        max_step = self.topology.max_joint_step_rad
+        for index, waypoint in enumerate(plan.waypoints):
+            if set(waypoint) != expected_arms:
+                return PlanningFailure(
+                    reason="planning_failed",
+                    message=f"Planned waypoint {index} arms {sorted(waypoint)} do not match {sorted(expected_arms)}",
+                )
+            for side, joints in waypoint.items():
+                expected_dof = len(self._arm_topology[side].joint_names)
+                if len(joints) != expected_dof:
+                    return PlanningFailure(
+                        reason="planning_failed",
+                        arm=side,
+                        message=f"Planned waypoint {index} for {side} has {len(joints)} joints; expected {expected_dof}",
+                    )
+                if max_step is not None and any(
+                    abs(after - before) > max_step * (1.0 + 1e-6)
+                    for after, before in zip(joints, previous[side])
+                ):
+                    return PlanningFailure(
+                        reason="joint_jump_rejected",
+                        arm=side,
+                        message=f"Planned waypoint {index} for {side} exceeds max_joint_step_rad",
+                    )
+            previous = {side: list(joints) for side, joints in waypoint.items()}
+        return None
+
     def _step_path(self, command: PathCommand) -> StepReceipt:
         execute_path = getattr(self.driver, "execute_path", None)
         if not callable(execute_path):
@@ -496,11 +535,18 @@ class RobotEpisodeAdapter:
         sample, poses = self._require_motion_ready()
         if set(command.arms) != set(self._arm_topology):
             raise RequestRejected("PathCommand must include all configured robot arms")
+        current_joints = {side: list(arm.joints) for side, arm in sample.arms.items()}
         arm_targets: dict[str, ArmStepTarget] = {}
+        moving_targets: dict[str, ArmCommand] = {}
+        held_targets: dict[str, JointTarget] = {}
+        held_poses: dict[str, dict[str, Any]] = {}
         grippers: dict[str, float] = {}
         sent_grippers: set[str] = set()
+
         for side, target in command.arms.items():
             if isinstance(target, JointTarget):
+                held_targets[side] = target
+                held_poses[side] = poses[side].model_dump(mode="json")
                 arm_targets[side] = ArmStepTarget(
                     joints=list(target.joints),
                     gripper=target.gripper,
@@ -509,8 +555,11 @@ class RobotEpisodeAdapter:
                 )
             else:
                 ws = self.workspace.get(side)
+                if ws is not None and not ws.contains(poses[side].position):
+                    raise RequestRejected(f"{side} measured pose is outside its configured workspace")
                 if ws is not None and not ws.contains(target.pose.position):
                     raise RequestRejected(f"{side} path target is outside its configured workspace")
+                moving_targets[side] = target
                 arm_targets[side] = ArmStepTarget(
                     pose=target.pose,
                     gripper=target.gripper,
@@ -519,17 +568,61 @@ class RobotEpisodeAdapter:
                 )
             grippers[side] = target.gripper
             sent_grippers.add(side)
+
         frame_id = next(iter(self._arm_topology.values())).control_frame
-        path_cmd = DriverPathCommand(
-            waypoints=[DriverStepCommand(arms=arm_targets, frame_id=frame_id)],
-            min_duration_s=command.min_duration_s,
-        )
-        return self._reconcile_dispatch(
+        planner_diagnostics: dict[str, Any] | None = None
+
+        if self.planner is not None and moving_targets:
+            plan = self.planner.plan_path(
+                current_joints,
+                {side: target.pose for side, target in moving_targets.items()},
+                held_joints={side: list(target.joints) for side, target in held_targets.items()},
+                max_joint_step_rad=self.topology.max_joint_step_rad,
+            )
+            if isinstance(plan, PlanningFailure):
+                return rejected_plan_path(plan, self.read_state())
+            validation_failure = self._validate_planned_path(plan, current_joints)
+            if validation_failure is not None:
+                return rejected_plan_path(validation_failure, self.read_state())
+
+            waypoints: list[DriverStepCommand] = []
+            last_index = len(plan.waypoints) - 1
+            for index, joint_frame in enumerate(plan.waypoints):
+                is_final = index == last_index
+                wp_arms: dict[str, ArmStepTarget] = {}
+                for side in self._arm_topology:
+                    held = side in held_targets
+                    gripper = grippers[side] if is_final else self.gripper_targets[side]
+                    wp_arms[side] = ArmStepTarget(
+                        pose=moving_targets[side].pose if (is_final and not held) else None,
+                        joints=list(joint_frame[side]),
+                        gripper=gripper,
+                        send_gripper=is_final,
+                        held=held,
+                    )
+                waypoints.append(DriverStepCommand(arms=wp_arms, frame_id=frame_id))
+            path_cmd = DriverPathCommand(
+                waypoints=waypoints,
+                min_duration_s=command.min_duration_s,
+                dt_s=plan.dt_s,
+            )
+            planner_diagnostics = dict(plan.diagnostics)
+        else:
+            path_cmd = DriverPathCommand(
+                waypoints=[DriverStepCommand(arms=arm_targets, frame_id=frame_id)],
+                min_duration_s=command.min_duration_s,
+            )
+
+        receipt = self._reconcile_dispatch(
             lambda: execute_path(path_cmd),
             grippers=grippers,
             sent_grippers=sent_grippers,
-            held_poses={},
+            held_poses=held_poses,
         )
+        if planner_diagnostics:
+            merged_diag = {**receipt.diagnostics, "planner": planner_diagnostics}
+            return receipt.model_copy(update={"diagnostics": merged_diag})
+        return receipt
 
     def step_native(self, command: NativeCommand) -> StepReceipt:
         raise RequestRejected("Raw native actions are unavailable on this robot backend")
@@ -601,4 +694,9 @@ class RobotEpisodeAdapter:
             if self.cameras is not None:
                 self.cameras.close()
         finally:
-            self.driver.close()
+            try:
+                close_planner = getattr(self.planner, "close", None)
+                if callable(close_planner):
+                    close_planner()
+            finally:
+                self.driver.close()
