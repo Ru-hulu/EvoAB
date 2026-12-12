@@ -193,7 +193,7 @@ class SceneTools(ToolProvider):
                 "get_robot_status",
                 "Measure the robot's current state without taking images or executing actions. "
                 "Returns named joint angles in radians, end-effector poses in each arm's control frame "
-                "(position in metres, quaternion wxyz), normalized gripper openings (0 closed, 1 open), "
+                "(position_m in metres, rpy_rad fixed-axis XYZ [roll, pitch, yaw] in radians), normalized gripper openings (0 closed, 1 open), "
                 "and the measurement time in seconds."
                 + (" Measured base pose and torso joints are included when available."
                    if set(BODY_CAPABILITIES.values()).intersection(self.episode.description.capabilities) else ""),

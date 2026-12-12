@@ -3,15 +3,14 @@
 Run with --tools-file examples/tools/lift.py to register both functions.
 """
 from evoab import tool
-from evoab.tools.gripper.pose import quaternion_to_rpy
 
 
 @tool(readonly=True)
 def grasp_site_poses(robot) -> dict:
     """Report every arm's grasp-site position (world metres) and orientation as [roll, pitch, yaw] radians."""
     state = robot.view_env_state()["state"]
-    return {name: {"position": arm["control_pose"]["position"],
-                   "rpy": [round(float(v), 5) for v in quaternion_to_rpy(arm["control_pose"]["quaternion"])]}
+    return {name: {"position": arm["control_pose"]["position_m"],
+                   "rpy": arm["control_pose"]["rpy_rad"]}
             for name, arm in state["arms"].items()}
 
 

@@ -66,7 +66,7 @@ def tool_specs(arms, *, opening_models=None, parameters: MotionParameters | None
         "(native waypoint IK remains strict; arrival still uses measured error from the original goal, with no automatic return to exact center). "
         "Otherwise, goal_recovery.nearest_feasible_pose (and stop_evidence.nearest_feasible_pose) reports the closest branch-feasible "
         "[x,y,z,roll,pitch,yaw] pose and its position/orientation deltas from the requested target so you can check clearance and adopt it if safe. "
-        "Inspect goal_recovery and per-arm execution_target_position/execution_target_quaternion when recovery occurs. ")
+        "Inspect goal_recovery and per-arm execution_target_pose when recovery occurs. ")
     rotation_budget = "" if wholepath else "Rotation consumes displacement budget. "
     path = (" One move is one preflighted path: the environment checks the whole path before dispatch, runs it "
             "without intermediate stops and arrival is checked once. The configured increment is a path segment, not "
@@ -152,7 +152,7 @@ class GripperTools(ToolProvider):
             "Motion & gripper notes:\n"
             "- `move` takes `[x, y, z, roll, pitch, yaw]` (metres, XYZ radians) at each arm's `control_frame` and preserves the previous gripper command.\n"
             "- Use `set_gripper` to open, close, or set a target gap while holding arm poses; do not copy measured opening back into `set_gripper` to hold a grasp.\n"
-            "- `state` reports `control_pose` as `position` + `wxyz` quaternion; pose arrival or `opening_stalled` does not prove object attachment.\n"
+            "- All arm poses in `robot_state`, `state`, and `move` use `position_m` + fixed-axis XYZ `rpy_rad` (`[roll, pitch, yaw]` in radians); pose arrival or `opening_stalled` does not prove object attachment.\n"
             "- `move` and `set_gripper` omit camera calibration; fresh camera images arrive in `current_observation` each turn."
         ), source="tools/gripper"),)
 
