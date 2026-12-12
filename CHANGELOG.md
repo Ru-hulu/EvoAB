@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Raise `PathCommand.max_segments` upper bound from `40` to `60`
+  (`evoab/envs/protocol/contracts.py`) so `wholepath` environments accept
+  `move(..., max_steps=60)` without protocol validation errors.
+
 - Reduce default gripper-tool `max_step_m` from `0.04` to `0.02` (2 cm/step)
   to cut inertial slip during transport, raise `move` `max_steps` default/limit
   to `30` / `60` accordingly (`evoab/tools/gripper/contracts.py`,

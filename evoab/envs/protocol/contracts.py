@@ -243,7 +243,7 @@ class PathCommand(Contract):
     kind: Literal["path"] = "path"
     arms: dict[str, ArmCommand | JointTarget]
     # Bounds on the path: at most max_segments straight segments of at most segment_m each.
-    max_segments: int = Field(ge=1, le=40, strict=True)
+    max_segments: int = Field(ge=1, le=60, strict=True)
     segment_m: FiniteFloat = Field(gt=0)
     # The command lasts at least this long; a pure hold keeps every joint for this time.
     min_duration_s: FiniteFloat = Field(default=0., ge=0)
