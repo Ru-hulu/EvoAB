@@ -80,8 +80,8 @@ def tool_specs(arms, *, opening_models=None, parameters: MotionParameters | None
         "items": schema({"arm": arm, "pose": POSE6}, ("arm", "pose")),
     }
     move_budget = {
-        "type": "integer", "minimum": 1, "maximum": 40,
-        "description": "Control-step budget for arm pose moves or holds. Defaults to 24 for pose goals and 1 for hold. "
+        "type": "integer", "minimum": 1, "maximum": 60,
+        "description": "Control-step budget for arm pose moves or holds. Defaults to 30 for pose goals and 1 for hold. "
                        "A pose goal may finish early; holds run the requested budget.",
     }
     tolerance = schema({
@@ -152,6 +152,7 @@ class GripperTools(ToolProvider):
             "Motion & gripper notes:\n"
             "- `move` takes `[x, y, z, roll, pitch, yaw]` (metres, XYZ radians) at each arm's `control_frame` and preserves the previous gripper command.\n"
             "- Use `set_gripper` to open, close, or set a target gap while holding arm poses; do not copy measured opening back into `set_gripper` to hold a grasp.\n"
+            "- In dense scenes, pre-narrow `gripper_opening_m` (object width + clearance, accounting for finger blade thickness) before descending rather than approaching fully open.\n"
             "- All arm poses in `robot_state`, `state`, and `move` use `position_m` + fixed-axis XYZ `rpy_rad` (`[roll, pitch, yaw]` in radians); pose arrival or `opening_stalled` does not prove object attachment.\n"
             "- `move` and `set_gripper` omit camera calibration; fresh camera images arrive in `current_observation` each turn."
         ), source="tools/gripper"),)
@@ -337,7 +338,7 @@ class GripperTools(ToolProvider):
                 raise RequestRejected("move only accepts arm poses; use set_gripper to change gripper state")
             if "pose" not in target:
                 raise RequestRejected("Every move target requires a 6-value pose")
-        return MoveRequest(targets=targets, max_steps=24 if max_steps is None else max_steps, tolerance=tolerance)
+        return MoveRequest(targets=targets, max_steps=30 if max_steps is None else max_steps, tolerance=tolerance)
 
     def move(self, targets=None, max_steps=None, tolerance=None, *, base=None, torso=None):
         request = self._motion_request(targets, max_steps, tolerance, base=base, torso=torso)

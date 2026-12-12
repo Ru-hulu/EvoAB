@@ -26,7 +26,7 @@ class MoveTarget(Contract):
 class MotionParameters(Contract):
     """Embodiment-owned interpolation and default arrival accuracy."""
 
-    max_step_m: FiniteFloat = Field(default=0.04, gt=0)
+    max_step_m: FiniteFloat = Field(default=0.02, gt=0)
     position_tolerance_m: FiniteFloat = Field(default=0.03, gt=0)
     orientation_tolerance_rad: FiniteFloat = Field(default=0.1, gt=0)
 
@@ -43,7 +43,7 @@ def motion_parameters(overrides: Mapping[str, Any] | None = None) -> MotionParam
 
 class MoveRequest(Contract):
     targets: list[MoveTarget] = Field(min_length=1)
-    max_steps: int = Field(default=24, ge=1, le=40, strict=True)
+    max_steps: int = Field(default=30, ge=1, le=60, strict=True)
     tolerance: PoseTolerance | None = None
 
     def parameters(self, defaults: MotionParameters) -> MotionParameters:
@@ -59,4 +59,4 @@ class StationaryRequest(Contract):
     arms: list[str] = Field(min_length=1)
     grippers: dict[str, Annotated[FiniteFloat, Field(ge=0, le=1)]]
     closing_arms: set[str] = Field(default_factory=set)
-    max_steps: int = Field(ge=1, le=40, strict=True)
+    max_steps: int = Field(ge=1, le=60, strict=True)
