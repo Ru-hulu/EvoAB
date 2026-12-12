@@ -80,31 +80,13 @@ set `EVOAB_CONTAINER_BUILD_PROXY=0` to disable host proxy forwarding. Setting
 `EVOAB_CONTAINER_BUILD_PROXY=1` forwards the full host proxy URLs as
 `docker build --build-arg` values, including any embedded credentials (visible
 in the host process list and potentially in image metadata). An image archive made with `docker save` can be imported instead of pulling
-(`evoab images pull BENCHMARK --archive FILE`, or Studio). `evoab images rm` (Studio: 卸载) removes a Docker deployment.
-LIBERO-PRO's optional expert preview videos are downloaded separately with
-`evoab benchmarks previews libero_pro`. `--wheel`
+(`evoab images pull BENCHMARK --archive FILE`, or Studio). `evoab images rm` removes a Docker deployment. `--wheel`
 bakes a matching `evoab-runtime` release into the image instead of mounting the
 running package, for pinned, reproducible evaluation images.
 
 `evoab deploy env --benchmark calvin --task open_drawer --gpu 0` runs one
 environment container in the foreground for runs that connect with
-`--env-url`. `deploy env` takes `--no-depth` itself; `evoab run` takes it from
-the recipe's `inputs`. Each environment
-service serves one prepared episode.
-
-**Policy and perception services are yours to run.** Docker holds benchmark
-environments only. A policy (VLA/WAM actor) or SAM3 server runs wherever you
-serve models, and EvoAB is its client: methods with the policy tool pass
-`--action-model-url` and `--action-model-checkpoint-sha256`; methods that
-enable scene segmentation pass `--sam3-url`. EvoAB's own servers speak these
-protocols and can be started in any Python environment that has the model's
-dependencies:
-
-```bash
-python -m evoab.servers.actor.server --config ACTOR.toml        # backends: starvla_calvin, starvla_libero
-python -m evoab.servers.perception.server --checkpoint sam3.pt --port 18762
-```
-
+`--env-url`. Each environment service serves one prepared episode.
 Services bind localhost and have no internet-facing authentication: run them on
 trusted machines.
 

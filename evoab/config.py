@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,8 +15,6 @@ from evoab.agent.context.prompt import get_prompt_builder
 
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 REASONING_EFFORTS: tuple[str, ...] = get_args(ReasoningEffort)
-ResourceScheduling = Literal["per-resource", "global-serial"]
-ExecutionMode = Literal["parallel", "replanning"]
 
 
 def _nonnegative(value: str) -> int:
@@ -78,13 +75,6 @@ def resolve_settings(args, integration_spec, *, explicit=(), agent_enabled=True)
     args.max_turns = int(getattr(args, "max_turns", 0) or 0)
     if args.max_turns < 0:
         raise ValueError("--max-turns must be nonnegative")
-    args.tool_return_mode = "immediate"
-    args.resource_scheduling = getattr(args, "resource_scheduling", None) or "per-resource"
-    if args.resource_scheduling not in {"per-resource", "global-serial"}:
-        raise ValueError(f"--resource-scheduling must be 'per-resource' or 'global-serial', got {args.resource_scheduling!r}")
-    args.execution_mode = getattr(args, "execution_mode", None)
-    if args.execution_mode is not None and args.execution_mode not in {"parallel", "replanning"}:
-        raise ValueError(f"--execution-mode must be 'parallel' or 'replanning', got {args.execution_mode!r}")
     args.depth = getattr(args, "depth", None)
     args.prompt_append = (getattr(args, "prompt_append", None) or "").strip()
     args.initial_observation = bool(getattr(args, "initial_observation", False))
@@ -130,20 +120,9 @@ def resolve_settings(args, integration_spec, *, explicit=(), agent_enabled=True)
     local = getattr(args, "deploy", None) == "local"
     if args.env_url is None and not local:
         args.env_url = runtime_env("ENV_URL")
-    if getattr(args, "sam3_url", None) is None:
-        args.sam3_url = runtime_env("SAM3_URL")
     from urllib.parse import urlsplit
 
-    if getattr(args, "command", None) == "run":
-        args.verifier_url = getattr(args, "verifier_url", None) or runtime_env("VERIFIER_URL")
-        raw_verifier_model = (getattr(args, "verifier_model", None) or runtime_env("VERIFIER_MODEL") or "").strip()
-        args.verifier_model = None if (not raw_verifier_model or raw_verifier_model.lower() == "none") else raw_verifier_model
-        if args.verifier_url and args.verifier_model:
-            raise ValueError("--verifier-url and --verifier-model are mutually exclusive")
-        timeout = getattr(args, "verifier_timeout_s", 30)
-        if not math.isfinite(timeout) or timeout <= 0:
-            raise ValueError("--verifier-timeout-s must be positive and finite")
-    for name in ("env_url", "sam3_url", "verifier_url", "base_url"):
+    for name in ("env_url", "base_url"):
         value = getattr(args, name, None)
         if value:
             try:
@@ -153,7 +132,7 @@ def resolve_settings(args, integration_spec, *, explicit=(), agent_enabled=True)
                     and url.hostname
                     and (url.port is None or url.port > 0)
                 )
-                if name in {"verifier_url", "base_url"}:
+                if name == "base_url":
                     valid = valid and url.scheme in {"http", "https"} and not (url.query or url.fragment)
             except ValueError:
                 valid = False
@@ -220,22 +199,16 @@ class SessionConfig(BaseModel):
     backend: str | None = Field(default=None, min_length=1)
     env_url: str | None = None
     episode_instance_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
-    verifier_url: str | None = None
-    verifier_model: str | None = Field(default=None, min_length=1)
-    verifier_timeout_s: float = Field(default=30, gt=0, allow_inf_nan=False)
     agent: AgentConfig | None = None
     # The benchmark's options, e.g. {"task": "libero_spatial/pick_up_...", "seed": 0}.
     benchmark_options: dict[str, Any] = Field(default_factory=dict, repr=False)
     instruction: str | None = None
-    sam3_url: str | None = None
     output_dir: Path | None = None
     episode_timeout_s: int = Field(default=10800, ge=0)
     max_turns: int = Field(default=0, ge=0)
     depth: bool | None = None
     prompt_append: str = ""
     initial_observation: bool = False
-    resource_scheduling: ResourceScheduling = "per-resource"
-    execution_mode: ExecutionMode | None = None
     debug: bool = False
 
     def resolve(self):

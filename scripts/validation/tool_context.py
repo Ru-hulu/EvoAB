@@ -239,13 +239,12 @@ class ToolContextTests(unittest.TestCase):
 
     def test_located_objects_add_update_anti_rollback_and_schema(self):
         # Schema exposes both target and batched targets with reuse guidance.
-        pixels_only = next(s for s in tool_specs(["head"], segmentation_enabled=False) if s.name == "locate")
+        pixels_only = next(s for s in tool_specs(["head"]) if s.name == "locate")
         self.assertIn("target", pixels_only.input_schema["properties"])
         self.assertIn("targets", pixels_only.input_schema["properties"])
+        self.assertEqual(pixels_only.input_schema["properties"]["method"]["enum"], ["pixels"])
         self.assertIn("reuse", pixels_only.input_schema["properties"]["target"]["description"].lower())
-        with_seg = next(s for s in tool_specs(["head"], segmentation_enabled=True) if s.name == "locate")
-        self.assertIn("target", with_seg.input_schema["properties"])
-        self.assertNotIn("target", with_seg.input_schema["required"])
+        self.assertNotIn("target", pixels_only.input_schema["required"])
 
         task = {"role": "user", "content": "Pick up the mint green scissors by 10 cm."}
         self.assertEqual(latest_located_objects([task]), {})
@@ -265,15 +264,13 @@ class ToolContextTests(unittest.TestCase):
                 },
             }) + "\n1 image(s) from this call are attached in the next user message.",
         }
-        # Locate object B ("baseball") via triangulate.
+        # Locate object B ("baseball") via pixels.
         baseball = {
             "role": "tool", "tool_call_id": "l2", "name": "locate",
             "content": json.dumps({
-                "call_ok": True, "method": "triangulate",
+                "call_ok": True, "method": "pixels", "camera": "head",
                 "target": "baseball", "snapshot_id": "snap-0", "state_version": 0,
-                "observations": [{"camera": "head", "pixel": {"x_px": 20, "y_px": 10}},
-                                 {"camera": "right_wrist", "pixel": {"x_px": 40, "y_px": 30}}],
-                "geometry": {"valid": True, "point_xyz": [0.15, 0.02, 0.80]},
+                "geometry": {"valid_count": 1, "points_xyz": [[0.15, 0.02, 0.80]], "median_xyz": [0.15, 0.02, 0.80]},
             }),
         }
         # Second locate for object A at step 12 updates A in place (case/spacing normalized).
@@ -289,7 +286,7 @@ class ToolContextTests(unittest.TestCase):
                 },
             }),
         }
-        # Stale step-0 re-locate for A and unmatched segment must NOT overwrite step-12 A.
+        # Stale step-0 re-locate for A and invalid-depth result must NOT overwrite step-12 A.
         stale_scissors = {
             "role": "tool", "tool_call_id": "l4", "name": "locate",
             "content": json.dumps({
@@ -298,21 +295,12 @@ class ToolContextTests(unittest.TestCase):
                 "geometry": {"valid_count": 1, "points_xyz": [[0.0, 0.0, 0.0]], "median_xyz": [0.0, 0.0, 0.0]},
             }),
         }
-        unmatched_scissors = {
+        invalid_scissors = {
             "role": "tool", "tool_call_id": "l5", "name": "locate",
             "content": json.dumps({
-                "call_ok": True, "method": "segment", "camera": "head",
+                "call_ok": True, "method": "pixels", "camera": "head",
                 "target": "mint green scissors", "snapshot_id": "snap-15", "state_version": 15,
-                "found": False, "score": 0.05, "reason": "below_threshold",
-            }),
-        }
-        # 2D-only segment adds object C ("tabletop") using prompt fallback when target omitted.
-        segment_2d = {
-            "role": "tool", "tool_call_id": "l6", "name": "locate",
-            "content": json.dumps({
-                "call_ok": True, "method": "segment", "camera": "head",
-                "prompt": "red cap", "snapshot_id": "snap-12", "state_version": 12,
-                "found": True, "score": 0.91, "box": [10, 20, 80, 90],
+                "geometry": {"valid_count": 0, "points_xyz": [], "median_xyz": None},
             }),
         }
         # Move turn verifies robot_state + located_objects coexist in the single maintained slot.
@@ -335,8 +323,7 @@ class ToolContextTests(unittest.TestCase):
             {"role": "assistant", "tool_calls": [{"id": "l2"}]}, baseball,
             {"role": "assistant", "tool_calls": [{"id": "l3"}]}, updated_scissors,
             {"role": "assistant", "tool_calls": [{"id": "l4"}]}, stale_scissors,
-            {"role": "assistant", "tool_calls": [{"id": "l5"}]}, unmatched_scissors,
-            {"role": "assistant", "tool_calls": [{"id": "l6"}]}, segment_2d,
+            {"role": "assistant", "tool_calls": [{"id": "l5"}]}, invalid_scissors,
             {"role": "assistant", "tool_calls": [{"id": "m1"}]}, move_receipt,
         ]
         window = build_turn_messages([task], transcript, arm_control_frames={"arm": "gripper_center"})
@@ -346,7 +333,7 @@ class ToolContextTests(unittest.TestCase):
         self.assertIn("robot_state", maintained)
         self.assertIn("located_objects", maintained)
         objs = maintained["located_objects"]
-        self.assertEqual(set(objs), {"mint green scissors", "baseball", "red cap"})
+        self.assertEqual(set(objs), {"mint green scissors", "baseball"})
         # Object A was updated in place to step 12, compact (no snapshot_id/bounds_m/points_m).
         self.assertEqual(objs["mint green scissors"]["state_version"], 12)
         self.assertEqual(objs["mint green scissors"]["position_m"], [0.394, -0.021, 0.875])
@@ -354,10 +341,8 @@ class ToolContextTests(unittest.TestCase):
         self.assertNotIn("bounds_m", objs["mint green scissors"])
         self.assertNotIn("points_m", objs["mint green scissors"])
         # Object B preserved intact.
-        self.assertEqual(objs["baseball"]["cameras"], ["head", "right_wrist"])
+        self.assertEqual(objs["baseball"]["camera"], "head")
         self.assertEqual(objs["baseball"]["position_m"], [0.15, 0.02, 0.80])
-        # Object C (2D-only segment) preserved with box_xyxy.
-        self.assertEqual(objs["red cap"]["box_xyxy"], [10, 20, 80, 90])
 
         # Unversioned locate payload must NEVER overwrite an already-versioned key.
         unversioned = {
@@ -512,17 +497,15 @@ class ToolContextTests(unittest.TestCase):
             artifacts=store,
             artifact_mirror=RemoteArtifactMirror(env_client, store),
         )
-        fake_perception = SimpleNamespace()
-        # Even with segmentation enabled, pixels and triangulate require target.
+        # Single-target pixels requires target, and unsupported methods are rejected.
         with self.assertRaises(RequestRejected):
-            run_locate(episode, perception=fake_perception, method="pixels", snapshot_id="snap-e2e",
+            run_locate(episode, method="pixels", snapshot_id="snap-e2e",
                        camera="head", points=[{"x_px": 2, "y_px": 2}])
         with self.assertRaises(RequestRejected):
-            run_locate(episode, perception=fake_perception, method="triangulate", snapshot_id="snap-e2e",
-                       observations=[{"camera": "head", "pixel": {"x_px": 2, "y_px": 2}},
-                                     {"camera": "wrist", "pixel": {"x_px": 2, "y_px": 2}}])
+            run_locate(episode, method="segment", snapshot_id="snap-e2e",
+                       camera="head", target="mint green scissors")
         out = run_locate(
-            episode, perception=fake_perception, method="pixels", snapshot_id="snap-e2e",
+            episode, method="pixels", snapshot_id="snap-e2e",
             camera="head", target="mint green scissors", points=[{"x_px": 2, "y_px": 2}],
         )
         self.assertEqual(out.extra["target"], "mint green scissors")

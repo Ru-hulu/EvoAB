@@ -4,7 +4,6 @@ from pathlib import Path
 
 from evoab.envs.docker.config import Recipe
 from evoab.envs.docker.runtime import query_python
-from .demo_assets import prepare_previews as prepare_previews
 from .server import REVISION, SUITES
 from evoab.envs.libero.local import episode_plan, task_catalog
 

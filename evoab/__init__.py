@@ -27,7 +27,6 @@ _EXPORTS = {
     "Session": ("session", "Session"),
     "run": ("session", "run_session"),
     "ToolClient": ("tools.client", "ToolClient"),
-    "ToolJob": ("tools.client", "ToolJob"),
     "ToolOutput": ("tools.toolkit", "ToolOutput"),
     "RunResult": ("records.artifacts.records", "RunResult"),
     "RunRecord": ("records.artifacts.records", "RunRecord"),

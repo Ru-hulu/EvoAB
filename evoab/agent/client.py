@@ -1,4 +1,4 @@
-"""OpenAI-compatible model client for EvoAB's built-in agent and verifier."""
+"""OpenAI-compatible model client for EvoAB's built-in agent."""
 
 from __future__ import annotations
 
@@ -44,21 +44,12 @@ def resolve_api_credentials(
     *,
     base_url: str | None = None,
     api_key: str | None = None,
-    verifier: bool = False,
 ) -> tuple[str | None, str | None]:
     """Resolve OpenAI-compatible base_url and api_key from explicit values or environment."""
-    resolved_base = base_url
-    if not resolved_base and verifier:
-        resolved_base = os.environ.get("EVOAB_VERIFIER_BASE_URL")
-    if not resolved_base:
-        resolved_base = os.environ.get("EVOAB_BASE_URL") or os.environ.get("OPENAI_BASE_URL")
+    resolved_base = base_url or os.environ.get("EVOAB_BASE_URL") or os.environ.get("OPENAI_BASE_URL")
     resolved_base = (resolved_base or "").strip() or None
 
-    resolved_key = api_key
-    if not resolved_key and verifier:
-        resolved_key = os.environ.get("EVOAB_VERIFIER_API_KEY")
-    if not resolved_key:
-        resolved_key = os.environ.get("EVOAB_API_KEY") or os.environ.get("OPENAI_API_KEY")
+    resolved_key = api_key or os.environ.get("EVOAB_API_KEY") or os.environ.get("OPENAI_API_KEY")
     resolved_key = (resolved_key or "").strip() or None
     return resolved_base, resolved_key
 
@@ -107,11 +98,10 @@ class OpenAIClient:
         extra_body: dict[str, Any] | None = None,
         stream: bool = False,
         control: EpisodeControl | None = None,
-        verifier: bool = False,
     ) -> None:
         self.model = model
         self.base_url, resolved_key = resolve_api_credentials(
-            base_url=base_url, api_key=api_key, verifier=verifier,
+            base_url=base_url, api_key=api_key,
         )
         # Local OpenAI-compatible servers (vLLM, SGLang, Ollama) often accept any non-empty key.
         self._api_key = resolved_key or ("EMPTY" if self.base_url else None)
@@ -122,7 +112,6 @@ class OpenAIClient:
         self.stream = bool(stream) or bool((self.extra_body or {}).get("enable_thinking"))
         self.control = control
         self._sdk: Any = None
-        self._loop: asyncio.AbstractEventLoop | None = None
 
     def _ensure_sdk(self) -> Any:
         if self._sdk is None:
@@ -268,31 +257,13 @@ class OpenAIClient:
             latency_s=latency,
         )
 
-    def complete(
-        self,
-        messages: list[dict[str, Any]],
-        *,
-        tools: list[dict[str, Any]] | None = None,
-        tool_choice: str | dict[str, Any] | None = None,
-    ) -> Completion:
-        """Synchronous convenience wrapper for single-shot callers such as the verifier."""
-        if self._loop is None or self._loop.is_closed():
-            self._loop = asyncio.new_event_loop()
-        return self._loop.run_until_complete(self.chat(messages, tools=tools, tool_choice=tool_choice))
-
     async def aclose(self) -> None:
         if self._sdk is not None:
             sdk, self._sdk = self._sdk, None
             await sdk.close()
 
     def close(self) -> None:
-        if self._loop is not None and not self._loop.is_closed():
-            try:
-                self._loop.run_until_complete(self.aclose())
-            finally:
-                self._loop.run_until_complete(self._loop.shutdown_asyncgens())
-                self._loop.close()
-        elif self._sdk is not None:
+        if self._sdk is not None:
             loop = asyncio.new_event_loop()
             try:
                 loop.run_until_complete(self.aclose())

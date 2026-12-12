@@ -1,4 +1,4 @@
-"""Exercise episode stops with the real session, native OpenAI loop, scheduler and protocol client on CPU."""
+"""Exercise episode stops with the real session, native OpenAI loop, executor and protocol client on CPU."""
 from __future__ import annotations
 
 import asyncio
@@ -169,27 +169,34 @@ class Stops(unittest.TestCase):
         self.assertEqual((len(self.requests), len(self.wire.steps)), (2, 1))
         self.assertEqual(result.record["agent_message"], "The next role can continue.")
 
-    def test_cancel_keeps_delayed_fourth_receipt_and_rejects_queued_move(self):
+    def test_cancel_keeps_delayed_fourth_receipt_and_rejects_followup_move(self):
         session = self.session(agent=False)
         fourth, release = threading.Event(), threading.Event()
+        results: dict[str, object] = {}
 
         def delay_fourth():
             if len(self.wire.steps) == 4:
                 fourth.set()
                 self.assertTrue(release.wait(5))
 
+        def run_gripper():
+            results["partial"] = session.tools.call("set_gripper", {"targets": [{"arm": "arm", "gripper": "open"}], "max_steps": 8})
+
         self.wire.on_step = delay_fourth
-        moving = session.tools.submit("set_gripper", {"targets": [{"arm": "arm", "gripper": "open"}], "max_steps": 8})
+        worker = threading.Thread(target=run_gripper)
+        worker.start()
         try:
             self.assertTrue(fourth.wait(5))
-            queued = session.tools.submit(*MOVE)
             session.cancel()
         finally:
             release.set()
-        partial = moving.result(5)
+        worker.join(timeout=5)
+        self.assertFalse(worker.is_alive())
+        partial = results["partial"]
         self.assertEqual((partial.action.executed, partial.action.complete), ("some", False))
         self.assertFalse(partial.extra["no_execution"])
-        self.assertTrue(queued.result(5).extra["no_execution"])
+        followup = session.tools.call(*MOVE)
+        self.assertTrue(followup.extra["no_execution"])
         self.assertEqual(len({r["identity"]["request_id"] for r in self.wire.steps}), 4)
         self.assertEqual(len(self.wire.steps), 4)
         self.assertEqual(session._assembly.integration_session.episode.state.native_steps, 4)

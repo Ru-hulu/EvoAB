@@ -3,13 +3,11 @@ from __future__ import annotations
 
 import argparse
 from typing import Any
-from urllib.parse import urlsplit
 
 from evoab.envs.base import IntegrationOptions, IntegrationSpec
 from evoab.envs.composition import ToolModule
 from evoab.envs.episode_tools import EPISODE_MODULE, SCENE_MODULE
 from evoab.envs.prepared_episode import PreparedEpisodeSession
-from evoab.tools.gripper import provider as gripper
 from evoab.tools.gripper.provider import GripperTools
 
 
@@ -25,16 +23,12 @@ def add_gripper_cli_args(parser: argparse.ArgumentParser) -> None:
 
 
 def validate_gripper_cli(args: Any) -> None:
-    if args.sam3_url:
-        address = urlsplit(args.sam3_url)
-        if address.scheme not in {"http", "https"} or not address.hostname or address.query or address.fragment:
-            raise ValueError("Perception endpoint must be an absolute HTTP(S) base URL")
+    del args
 
 
 GRIPPER_MODULE = ToolModule(
     "gripper",
     lambda session: GripperTools(session.episode),
-    gripper.tool_policies(),
     label="Gripper motion",
     description="Move the robot or check a planned motion against measured state.",
 )

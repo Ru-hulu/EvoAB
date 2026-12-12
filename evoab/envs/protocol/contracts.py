@@ -256,8 +256,7 @@ ActionCommand = Annotated[PoseCommand | JointCommand | NativeCommand | PathComma
 class StepReceipt(Contract):
     """One primitive step's result.
 
-    The three recovery facts tell the tool layer what a refused or interrupted step did; the
-    replanning execution mode derives the model-facing ``replan`` report from them. An
+    The three recovery facts tell the tool layer what a refused or interrupted step did. An
     environment that reports none keeps the defaults: a simulated step leaves the world at rest.
     """
 

@@ -77,18 +77,6 @@ class AgentRunFinished(Event):
 
 
 @dataclass
-class AssistantText(Event):
-    text: str = ""
-    agent_step: int = 0
-    turn: int = 0
-
-
-@dataclass
-class ToolQueueSnapshot(Event):
-    resources: dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass
 class ToolCall(Event):
     call_id: str = ""
     batch_id: str = ""
@@ -120,29 +108,11 @@ class ErrorEvent(Event):
     turn: int = 0
 
 
-@dataclass
-class ToolExecution(Event):
-    execution_id: str = ""
-    call_id: str = ""
-    batch_id: str = ""
-    job_id: str = ""
-    tool_name: str = ""
-    arguments: dict[str, Any] = field(default_factory=dict)
-    resource: str = ""
-    phase: str = ""
-    success: bool | None = None
-    error: str = ""
-    role: str = ""
-    role_run: str = ""
-
-
 def event_to_record(event: Event) -> dict[str, Any]:
     """Convert an Event dataclass into a JSONL-compatible dictionary."""
     record = asdict(event)
     record["timestamp"] = record.pop("timestamp_unix_s")
-    if isinstance(event, AssistantText):
-        record["step"] = record.pop("agent_step")
-    elif isinstance(event, (ToolCall, ErrorEvent)):
+    if isinstance(event, (ToolCall, ErrorEvent)):
         record["step"] = record.pop("source_step")
     elif isinstance(event, ToolResult):
         record["step"] = record.pop("tool_execution_seq")
@@ -181,7 +151,6 @@ class EventLog:
         self._file: IO[str] | None = None
         self._path: Path | None = None
         self._artifacts: ArtifactStore | None = None
-        self._last_queue_resources: dict[str, Any] | None = None
         self._write_failed = False
         self._listeners: list[Callable[[Event], None]] = []
         self._errors: dict[str, str] = {}
@@ -244,9 +213,6 @@ class EventLog:
     def _write_event(self, event: Event) -> None:
         assert self._file is not None
         record = event_to_record(event)
-        queue_resources = record.get("resources", {}) if isinstance(event, ToolQueueSnapshot) else None
-        if queue_resources is not None and queue_resources == self._last_queue_resources:
-            return
         if isinstance(event, ToolResult) and event.images:
             if self._artifacts is not None and self._artifacts.retain_images:
                 for image, item in zip(event.images, record["images"]):
@@ -256,8 +222,6 @@ class EventLog:
             else:
                 record["images"] = []
         self._file.write(encode_event(record))
-        if queue_resources is not None:
-            self._last_queue_resources = queue_resources
         if isinstance(event, AgentRunFinished):
             self._file.flush()
 

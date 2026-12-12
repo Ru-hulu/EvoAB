@@ -6,8 +6,7 @@ one container per launch, like Harbor. EvoAB's own code is not in the image:
 every container mounts the running ``evoab`` package read-only, so changing
 EvoAB never requires rebuilding an image. Images change only when the simulator
 recipe, the dependencies or the ``prepare`` commands change, and their tags are
-derived from exactly those inputs. Policy (actor) and SAM3 services are not
-deployed here: users run them and pass their URLs. An integration declares
+derived from exactly those inputs. An integration declares
 ``container.toml`` next to its deployment module (a custom benchmark's manifest
 names the user's own image instead):
 
@@ -72,7 +71,7 @@ CODE_ROOT = "/opt/evoab-runtime"
 
 @dataclass(frozen=True)
 class ContainerSpec:
-    #: Name of the runtime image (an integration, ``actor-…`` or ``sam3``); also its label.
+    #: Name of the benchmark runtime image; also its label.
     integration: str
     python: str
     #: Package the ``dockerfile`` path is relative to.

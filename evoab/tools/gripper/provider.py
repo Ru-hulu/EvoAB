@@ -4,7 +4,6 @@ from __future__ import annotations
 from collections.abc import Collection
 
 from evoab.agent.context.prompt import PromptContribution
-from evoab.runtime.scheduler import ToolExecutionPolicy
 from evoab.envs.protocol.contracts import (
     LIVE_ROBOT_STATE, POSE_PATH_IK, BaseCommand, BodyPathCheckRequest, EpisodeInfo,
     PosePathCheckRequest, RequestRejected, StepRequest, TorsoCommand,
@@ -34,16 +33,6 @@ RECOVERY_FACTS = ("execution_outcome", "stop_confirmed", "requires_operator_reco
 
 def supports_move_check(capabilities: Collection[str]) -> bool:
     return {LIVE_ROBOT_STATE, POSE_PATH_IK}.issubset(capabilities)
-
-
-def tool_policies():
-    return {
-        "move": ToolExecutionPolicy(resource_key="episode", return_mode="background",
-                                    concurrency="exclusive", mutates_world=True),
-        SET_GRIPPER: ToolExecutionPolicy(resource_key="episode", return_mode="background",
-                                         concurrency="exclusive", mutates_world=True),
-        CHECK_MOVE_FEASIBILITY: ToolExecutionPolicy(resource_key="episode", concurrency="exclusive"),
-    }
 
 
 def tool_specs(arms, *, opening_models=None, parameters: MotionParameters | None = None, normalized_opening_tolerance=None,
@@ -213,13 +202,7 @@ class GripperTools(ToolProvider):
         return True if confirmed else None
 
     def action_outcome(self, feedback, *, uncertain=False, facts=None) -> ActionOutcome:
-        """What the action did, for the replanning execution mode (execution/replanning.py).
-
-        ``facts`` are the last primitive receipt's recovery facts (``StepReceipt``):
-        ``execution_outcome`` (``none``, ``partial`` or ``unknown``) says what a refused or
-        interrupted command ran, ``stop_confirmed`` lets a physical environment resume by
-        replanning, and ``requires_operator_recovery`` leaves recovery to the operator.
-        """
+        """Summarize physical execution state from motion feedback and step receipt facts."""
         facts = facts or {}
         reason = feedback.get("stop_reason")
         outcome = facts.get("execution_outcome")

@@ -2,7 +2,6 @@
 from dataclasses import replace
 
 from evoab.agent.context.prompt import PromptContribution
-from evoab.runtime.scheduler import ToolExecutionPolicy
 from evoab.envs.protocol.contracts import BODY_CAPABILITIES, LIVE_ROBOT_STATE, CaptureRequest, EnvironmentDescription
 from evoab.tools.presentation import round_physical, state_for_model
 from evoab.tools.scene.perception import locate, snapshot_images, snapshot_metadata
@@ -26,19 +25,7 @@ PIXEL_TARGET = schema({
 NAMES = ("view_env_state", "capture_scene", "locate", "get_robot_status")
 
 
-def tool_policies():
-    return {
-        "view_env_state": ToolExecutionPolicy(resource_key="episode", concurrency="parallel"),
-        "get_robot_status": ToolExecutionPolicy(resource_key="episode", concurrency="exclusive"),
-        # A new snapshot is what a replan after a failed action starts from.
-        "capture_scene": ToolExecutionPolicy(resource_key="episode", concurrency="exclusive",
-                                             replan_observation=True),
-        "locate": ToolExecutionPolicy(resource_key="perception", concurrency="parallel"),
-    }
-
-
-def tool_specs(cameras, *, segmentation_enabled=True, depth_cameras=None, calibrated_cameras=None,
-               scene_geometry=False):
+def tool_specs(cameras, *, depth_cameras=None, calibrated_cameras=None):
     if not cameras:
         return [ToolSpec("view_env_state", "Read a completed robot state without advancing physics.",
                          schema({"step": {"type": "integer", "minimum": -1, "default": -1}}), True)]
@@ -56,78 +43,29 @@ def tool_specs(cameras, *, segmentation_enabled=True, depth_cameras=None, calibr
         ToolSpec("capture_scene",
             "Explicitly freeze RGB, depth and calibration from one state without advancing action steps. "
             "Every model turn already includes fresh calibrated camera observations and current_observation.snapshot_id (and locate defaults to it automatically), "
-            "so do not call capture_scene on Round 1 or after move/set_gripper; use it only when replanning requires a new capture or on live hardware when the scene changed without robot motion."
+            "so do not call capture_scene on Round 1 or after move/set_gripper; use it only on live hardware when the scene changed without robot motion."
             if depth_cameras else
             "Explicitly freeze RGB and calibration from one state without advancing action steps. "
-            "Every model turn already includes fresh camera observations and current_observation.snapshot_id; call capture_scene only when replanning requires a new capture or when the scene changed without robot motion.",
+            "Every model turn already includes fresh camera observations and current_observation.snapshot_id; call capture_scene only when the scene changed without robot motion.",
             schema({"cameras": views}), True),
     ]
-    methods, properties, descriptions = [], {}, []
-    if depth_cameras:
-        properties["points"] = {"type": "array", "items": PIXEL, "minItems": 1, "maxItems": 4}
-        properties["targets"] = {
-            "type": "array",
-            "items": PIXEL_TARGET,
-            "minItems": 1,
-            "maxItems": 12,
-            "description": (
-                "Batch 1–12 {target, points} objects on the same camera and snapshot in a single method=pixels call, "
-                "returning one combined numbered overlay image (T1.1, T2.1, ...) and updating all targets in located_objects. "
-                "Do not combine with top-level target or points."
-            ),
-        }
-    if segmentation_enabled:
-        methods.append("segment")
-        properties.update(prompt={"type": "string"}, point=PIXEL,
-                          min_score={"type": "number", "minimum": 0, "maximum": 1, "default": .2})
-        descriptions.append(
-            "method=segment accepts exactly one text prompt or mask-refinement point={x_px,y_px}. "
-            "When found=true, inspect overlays, geometry_valid and geometry_quality; "
-            "an unmatched result has found=false, reason and score, without geometry quality."
-            if depth_cameras else
-            "method=segment requires camera and exactly one text prompt or refinement point={x_px,y_px}. "
-            "Returns found, score, a 2D box and overlay; inspect identity in the overlay.")
-        descriptions.append("A returned segment box uses [x_min,y_min,x_max,y_max] (xyxy): "
-                            "x is column, y is row.")
-    if depth_cameras:
-        methods.append("pixels")
-        descriptions.insert(0,
-            "Locate one or more features in an immutable calibrated snapshot (omit snapshot_id to use the current turn's presented current_observation.snapshot_id, or pass any snapshot_id returned by move, set_gripper, or capture_scene). "
-            "For method=pixels, prefer targets=[{target, points:[{x_px,y_px},...]}, ...] to localize multiple objects on the same camera in a single call with one combined overlay; "
-            "for a single object, pass target + points (1–4 interior surface samples). "
-            "Inspect geometry.valid and geometry.valid_count; "
-            "geometry.points_xyz corresponds to geometry.input_pixels for valid entries only.")
-        if not segmentation_enabled:
-            descriptions.append("Segmentation is unavailable in this session.")
-        if set(depth_cameras) != set(cameras):
-            descriptions.append(f"Depth geometry is available only on cameras: {', '.join(depth_cameras)}.")
-    if (not depth_cameras or scene_geometry) and len(calibrated_cameras) >= 2:
-        methods.append("triangulate")
-        properties["observations"] = {"type": "array", "minItems": 2, "maxItems": min(3, len(calibrated_cameras)),
-            "items": schema({"camera": {"type": "string", "enum": calibrated_cameras},
-                             "pixel": PIXEL}, ("camera", "pixel"))}
-        descriptions.append("method=triangulate requires observations from 2-3 distinct cameras in this snapshot, "
-                            "each {camera,pixel:{x_px,y_px}} identifying the SAME physical point. "
-                            "Omit camera, points, prompt and point. Uses RGB pinhole calibration to return geometry.valid, "
-                            "reasons, ray_angle_deg and reprojection_errors_px; point_xyz exists only when valid. "
-                            "No automatic correspondence matching: low reprojection error does not prove identity. "
-                            "Do not match independent mask centers. Use distinct viewpoints and undistorted images.")
-    if scene_geometry and "triangulate" in methods:
-        properties["correspondences"] = {"type": "array", "minItems": 1, "maxItems": 64,
-                                          "items": properties["observations"]}
-        properties["fit_table"] = {"type": "boolean", "default": False}
-        descriptions.append("Alternatively supply correspondences=[observations,...] for multiple points; "
-                            "fit_table=true fits at least three valid non-collinear world points. Do not also supply observations.")
     if not calibrated_cameras:
-        from dataclasses import replace
         specs = [replace(spec, description=(
             "Read completed RGB/state records without advancing physics; camera calibration is disabled. "
             "step=-1 selects the latest record; step=0 the initial record."
             if spec.name == "view_env_state" else
-            "Freeze RGB into an immutable snapshot; camera intrinsics and extrinsics are unavailable. "
-            "Use snapshot_id for 2D segmentation when exposed; capture does not recover calibration."))
+            "Freeze RGB into an immutable snapshot; camera intrinsics and extrinsics are unavailable."))
             for spec in specs]
-    if methods:
+    if depth_cameras:
+        descriptions = [
+            "Locate one or more features in an immutable calibrated snapshot (omit snapshot_id to use the current turn's presented current_observation.snapshot_id, or pass any snapshot_id returned by move, set_gripper, or capture_scene). "
+            "For method=pixels, prefer targets=[{target, points:[{x_px,y_px},...]}, ...] to localize multiple objects on the same camera in a single call with one combined overlay; "
+            "for a single object, pass target + points (1–4 interior surface samples). "
+            "Inspect geometry.valid and geometry.valid_count; "
+            "geometry.points_xyz corresponds to geometry.input_pixels for valid entries only.",
+        ]
+        if set(depth_cameras) != set(cameras):
+            descriptions.append(f"Depth geometry is available only on cameras: {', '.join(depth_cameras)}.")
         descriptions.append(
             "Every input and returned sample pixel uses named integer fields {x_px,y_px}. "
             "The top-left pixel is (0,0); x increases rightward and y downward. "
@@ -135,59 +73,68 @@ def tool_specs(cameras, *, segmentation_enabled=True, depth_cameras=None, calibr
             "Image dimensions are image_size={width_px,height_px}. "
             "Overlay captions identify target, camera and snapshot."
         )
-        properties["target"] = {
-            "type": "string",
-            "minLength": 1,
-            "description": (
-                "Short canonical name of the object or feature being localized (e.g. 'left_bowl'). "
-                "Always reuse the existing key in located_objects when re-localizing the same object "
-                "(updates in place; never add numbered suffixes like _2, _3, or _now). "
-                "Only introduce a new name for a distinct object."
-            ),
-        }
         descriptions.append(
             "Pass target (or targets for batched method=pixels) to add or update entries in the context's located_objects table; "
-            "target is required for single-target pixels and triangulate"
-            + (", and method=segment defaults target to prompt." if segmentation_enabled else ".")
+            "target is required for single-target pixels."
         )
-        description = (
-            " ".join(descriptions) + " Geometry does not establish object identity or a safe grasp point."
-            if depth_cameras else
-            "Locate a feature in one immutable calibrated snapshot (omit snapshot_id to use the current turn's presented snapshot). Coordinates start at top-left. "
-            + " ".join(descriptions) + " Geometry does not establish a safe grasp point.")
-        required_fields = ["method"]
-        if "triangulate" not in methods:
-            required_fields.append("camera")
-        specs.append(ToolSpec("locate", description,
-            schema({"method": {"type": "string", "enum": methods},
-                    "snapshot_id": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "Optional immutable snapshot ID; omit to automatically use the current turn's presented current_observation.snapshot_id.",
-                    },
-                    "camera": camera,
-                    **properties}, tuple(required_fields)), True))
+        properties = {
+            "method": {"type": "string", "enum": ["pixels"]},
+            "snapshot_id": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Optional immutable snapshot ID; omit to automatically use the current turn's presented current_observation.snapshot_id.",
+            },
+            "camera": camera,
+            "target": {
+                "type": "string",
+                "minLength": 1,
+                "description": (
+                    "Short canonical name of the object or feature being localized (e.g. 'left_bowl'). "
+                    "Always reuse the existing key in located_objects when re-localizing the same object "
+                    "(updates in place; never add numbered suffixes like _2, _3, or _now). "
+                    "Only introduce a new name for a distinct object."
+                ),
+            },
+            "points": {"type": "array", "items": PIXEL, "minItems": 1, "maxItems": 4},
+            "targets": {
+                "type": "array",
+                "items": PIXEL_TARGET,
+                "minItems": 1,
+                "maxItems": 12,
+                "description": (
+                    "Batch 1–12 {target, points} objects on the same camera and snapshot in a single method=pixels call, "
+                    "returning one combined numbered overlay image (T1.1, T2.1, ...) and updating all targets in located_objects. "
+                    "Do not combine with top-level target or points."
+                ),
+            },
+        }
+        specs.append(ToolSpec(
+            "locate",
+            " ".join(descriptions) + " Geometry does not establish object identity or a safe grasp point.",
+            schema(properties, ("method", "camera")),
+            True,
+        ))
     return specs
 
 
-def camera_tool_specs(environment: EnvironmentDescription, *, segmentation_enabled: bool) -> list[ToolSpec]:
+def camera_tool_specs(environment: EnvironmentDescription) -> list[ToolSpec]:
     cameras = environment.cameras
-    return tool_specs([camera.name for camera in cameras], segmentation_enabled=segmentation_enabled,
-                      depth_cameras=[camera.name for camera in cameras if camera.has_depth],
-                      calibrated_cameras=[camera.name for camera in cameras if camera.has_calibration],
-                      scene_geometry=environment.metadata.get("scene_geometry", False))
+    return tool_specs(
+        [camera.name for camera in cameras],
+        depth_cameras=[camera.name for camera in cameras if camera.has_depth],
+        calibrated_cameras=[camera.name for camera in cameras if camera.has_calibration],
+    )
 
 
 class SceneTools(ToolProvider):
     provider_id = "scene"
 
-    def __init__(self, episode, *, perception=None):
+    def __init__(self, episode):
         self.episode = episode
-        self.perception = perception
 
     def _specs(self):
         cameras = self.episode.description.environment.cameras
-        specs = camera_tool_specs(self.episode.description.environment, segmentation_enabled=self.perception is not None)
+        specs = camera_tool_specs(self.episode.description.environment)
         if LIVE_ROBOT_STATE in getattr(self.episode.description, "capabilities", ()):
             specs.append(ToolSpec(
                 "get_robot_status",
@@ -270,4 +217,4 @@ class SceneTools(ToolProvider):
         })
 
     def locate(self, **arguments):
-        return locate(self.episode, perception=self.perception, **arguments)
+        return locate(self.episode, **arguments)

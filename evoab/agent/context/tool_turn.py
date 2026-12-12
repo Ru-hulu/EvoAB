@@ -351,8 +351,7 @@ def _z_range(geometry: Mapping[str, Any]) -> list[float] | None:
 
 def _extract_locate_entries(payload: Mapping[str, Any]) -> list[tuple[str, int | None, dict[str, Any]]]:
     """Normalize a successful locate payload into compact maintained located_objects entries."""
-    method = payload.get("method")
-    if method not in ("pixels", "segment", "triangulate"):
+    if payload.get("method") != "pixels":
         return []
     raw_version = payload.get("state_version")
     state_version = raw_version if isinstance(raw_version, int) and not isinstance(raw_version, bool) else None
@@ -362,7 +361,7 @@ def _extract_locate_entries(payload: Mapping[str, Any]) -> list[tuple[str, int |
     if state_version is not None:
         base["state_version"] = state_version
 
-    if method == "pixels" and isinstance(payload.get("targets"), list):
+    if isinstance(payload.get("targets"), list):
         entries: list[tuple[str, int | None, dict[str, Any]]] = []
         for item in payload["targets"]:
             if not isinstance(item, Mapping):
@@ -381,78 +380,20 @@ def _extract_locate_entries(payload: Mapping[str, Any]) -> list[tuple[str, int |
             entries.append((key, state_version, entry))
         return entries
 
-    key = _normalize_target_key(payload.get("target") or (payload.get("prompt") if method == "segment" else None))
+    key = _normalize_target_key(payload.get("target"))
     if key is None:
         return []
-
-    if method == "pixels":
-        geometry = payload.get("geometry")
-        if not isinstance(geometry, Mapping):
-            return []
-        valid_count = geometry.get("valid_count")
-        median = geometry.get("median_xyz")
-        if not isinstance(valid_count, int) or valid_count <= 0 or median is None:
-            return []
-        entry = {**base, "position_m": median}
-        if (z_rng := _z_range(geometry)) is not None:
-            entry["z_range_m"] = z_rng
-        return [(key, state_version, entry)]
-
-    if method == "segment":
-        if payload.get("found") is not True:
-            return []
-        geometry = payload.get("geometry")
-        has_3d = (
-            isinstance(geometry, Mapping)
-            and geometry.get("median_xyz") is not None
-            and payload.get("geometry_valid") is not False
-        )
-        if has_3d:
-            entry = {**base, "position_m": geometry["median_xyz"]}
-            if (z_rng := _z_range(geometry)) is not None:
-                entry["z_range_m"] = z_rng
-        elif isinstance(payload.get("box"), list) and len(payload["box"]) == 4:
-            entry = {**base}
-        else:
-            return []
-        if isinstance(payload.get("box"), list) and len(payload["box"]) == 4:
-            entry["box_xyxy"] = payload["box"]
-        if isinstance(payload.get("score"), (int, float)) and not isinstance(payload.get("score"), bool):
-            entry["score"] = payload["score"]
-        return [(key, state_version, entry)]
-
-    # method == "triangulate"
     geometry = payload.get("geometry")
-    if isinstance(geometry, Mapping):
-        if geometry.get("valid") is not True or geometry.get("point_xyz") is None:
-            return []
-        observations = payload.get("observations")
-        cameras = [
-            item["camera"] for item in observations
-            if isinstance(item, Mapping) and isinstance(item.get("camera"), str)
-        ] if isinstance(observations, list) else []
-        entry = {**base}
-        if cameras:
-            entry["cameras"] = cameras
-        entry["position_m"] = geometry["point_xyz"]
-        return [(key, state_version, entry)]
-
-    batch = payload.get("points")
-    if isinstance(batch, list) and batch:
-        valid_points = [
-            item["geometry"]["point_xyz"]
-            for item in batch
-            if isinstance(item, Mapping)
-            and isinstance(item.get("geometry"), Mapping)
-            and item["geometry"].get("valid") is True
-            and item["geometry"].get("point_xyz") is not None
-        ]
-        if not valid_points:
-            return []
-        entry = {**base, "points_m": valid_points}
-        if isinstance(payload.get("table_plane"), Mapping):
-            entry["table_plane"] = dict(payload["table_plane"])
-        return [(key, state_version, entry)]
+    if not isinstance(geometry, Mapping):
+        return []
+    valid_count = geometry.get("valid_count")
+    median = geometry.get("median_xyz")
+    if not isinstance(valid_count, int) or valid_count <= 0 or median is None:
+        return []
+    entry = {**base, "position_m": median}
+    if (z_rng := _z_range(geometry)) is not None:
+        entry["z_range_m"] = z_rng
+    return [(key, state_version, entry)]
 
     return []
 
